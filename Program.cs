@@ -23,15 +23,14 @@ namespace DigitalJeeves.ArchieGraph;
 /// <summary>Command line host for the implementation map.</summary>
 public static class Program
 {
-    private const string DefaultMapPath = "docs/impl-map.json";
-
     private const string Usage = """
         codegraph <command> [options]
 
-          emit     [--out docs/impl-map.json] [--tfm net10.0] [--all-edges]
-                   Build the map from the four projects and write canonical JSON. Refuses when a
-                   source file under src/ or tests/ is untracked, because the map is built from the
-                   index and would silently omit it: stage it or delete it.
+          emit     [--out <path>] [--tfm <moniker>] [--all-edges] [--no-restore]
+                   Discover the projects, load them and write canonical JSON. Refuses when a source
+                   file the map tracks is untracked, because the map is built from the index and
+                   would silently omit it: stage it or delete it. A scoped project without
+                   obj/project.assets.json is restored once before loading (--no-restore opts out).
 
           check    [--staged | --head] [--file <path>] [--map <path>]
                    Compare the map with the staged index (--staged) or HEAD (--head, default).
@@ -44,8 +43,20 @@ public static class Program
                    Read the map and report one type or file: declaration site, edges, tests.
                    No Roslyn, no project load. Use this instead of reading the JSON.
 
-          callers  --symbol <name> [--depth N] [--tfm net10.0] [--no-cache]
+          callers  --symbol <name> [--depth N] [--tfm <moniker>] [--no-cache] [--no-restore]
                    Live query: who calls a type or member, with file:line. Depth 1 is direct.
+
+          --list-projects [--config <path>]
+                   Print what discovery found - every project with its role and the evidence for it,
+                   the projects it left out, the root solutions, any warnings and the configured
+                   globs - then exit 0 without loading a project.
+
+        Options:
+          --config <path>   Read a configuration file other than codegraph.json. The default is
+                            optional; a named file that exists nowhere is an error.
+          --tfm <moniker>   Prefer this target framework for projects that multi-target. The default
+                            is per project: the highest framework each project targets.
+          --no-restore      Skip the automatic `dotnet restore` of projects without assets.
 
         Exit codes: 0 = match or write succeeded, 1 = drift or behind, 2 = usage or load error.
         """;
@@ -61,13 +72,15 @@ public static class Program
         }
         catch (GitBlobs.GitException exception)
         {
-            Console.Error.WriteLine("codegraph: " + exception.Message);
-            return 2;
+            return Error(exception.Message);
+        }
+        catch (InvalidDataException exception)
+        {
+            return Error(exception.Message);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            Console.Error.WriteLine("codegraph: " + exception.GetType().Name + ": " + exception.Message);
-            return 2;
+            return Error(exception.GetType().Name + ": " + exception.Message);
         }
     }
 
@@ -79,11 +92,15 @@ public static class Program
             return 0;
         }
 
-        string command = args[0];
+        // `codegraph --list-projects` names its work with an option rather than a command, so a
+        // leading option is not a command name: the whole line is parsed as options instead.
+        string command = args[0].StartsWith('-') ? string.Empty : args[0];
+        string[] rest = command.Length == 0 ? args : args.Skip(1).ToArray();
+
         Options options;
         try
         {
-            options = Options.Parse(args.Skip(1).ToArray());
+            options = Options.Parse(rest);
         }
         catch (ArgumentException exception)
         {
@@ -103,27 +120,159 @@ public static class Program
         }
         catch (GitBlobs.GitException exception)
         {
-            Console.Error.WriteLine("codegraph: " + exception.Message);
-            return 2;
+            return Error(exception.Message);
+        }
+
+        // The scope and the discovery are built exactly once, so every command in this run agrees
+        // about which paths are mapped and which projects are loaded.
+        SourceScope scope;
+        try
+        {
+            string? config = options.Config == null
+                ? null
+                : InRepository(root, "--config", options.Config);
+            scope = SourceScope.Load(root, config);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+        catch (InvalidDataException exception)
+        {
+            return Error(exception.Message);
+        }
+
+        DiscoveryResult discovery;
+        try
+        {
+            discovery = ProjectDiscovery.Discover(root, scope);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
+        if (options.ListProjects)
+        {
+            return ListProjects(scope, discovery, options);
+        }
+
+        // A degraded discovery is a warning on every command, not only on --list-projects: a root
+        // solution that could not be parsed, or a solution line that pointed outside the repository,
+        // changes which projects the map covers, and the user has to be told before reading the map.
+        foreach (string warning in discovery.Warnings)
+        {
+            Console.Error.WriteLine("codegraph: warning: " + warning);
+        }
+
+        if (command.Length == 0)
+        {
+            return UsageError("no command given");
         }
 
         return command switch
         {
-            "emit" => await EmitAsync(root, options).ConfigureAwait(false),
-            "check" => Check(root, options),
-            "status" => Status(root, options),
-            "query" => Query(root, options),
-            "callers" => await CallersAsync(root, options).ConfigureAwait(false),
+            "emit" => await EmitAsync(root, scope, discovery, options).ConfigureAwait(false),
+            "check" => Check(root, scope, discovery, options),
+            "status" => Status(root, scope, discovery, options),
+            "query" => Query(root, scope, discovery, options),
+            "callers" => await CallersAsync(root, scope, discovery, options).ConfigureAwait(false),
             _ => UsageError("unknown command '" + command + "'"),
         };
     }
 
-    private static async Task<int> EmitAsync(string root, Options options)
+    /// <summary>
+    /// Prints what discovery found, so a user can sanity-check the project set with no configuration
+    /// at all. Nothing is loaded and MSBuild is never located, so this is safe in any repository.
+    /// </summary>
+    private static int ListProjects(SourceScope scope, DiscoveryResult discovery, Options options)
     {
+        // Discovery needs no configuration, so "where did the scope come from" has to be legible: an
+        // explicit --config, the optional codegraph.json, or neither. The hash distinguishes two
+        // different codegraph.json files and the default in one line.
+        string config = options.Config ?? "codegraph.json (optional)";
+
+        Console.WriteLine("codegraph: scope");
+        Console.WriteLine("  config:       " + config);
+        Console.WriteLine("  map:          " + scope.MapPath);
+        Console.WriteLine("  tfm:          " + (scope.Tfm ?? "(auto: the highest each project targets)"));
+        Console.WriteLine("  exclude:      " + Join(scope.Exclude));
+        Console.WriteLine("  include:      " + Join(scope.Include));
+        Console.WriteLine("  testProjects: " + Join(scope.TestProjects));
+        Console.WriteLine("  config hash:  " + scope.ConfigHash);
+        Console.WriteLine();
+
+        Console.WriteLine("codegraph: root solutions");
+        if (discovery.Solutions.Count == 0)
+        {
+            Console.WriteLine("  (none, so every tracked project is used)");
+        }
+        else
+        {
+            foreach (string solution in discovery.Solutions)
+            {
+                Console.WriteLine("  " + solution);
+            }
+
+            if (discovery.Solutions.Count > 1)
+            {
+                Console.WriteLine(
+                    "  (several, so every tracked project is used: there is no way to pick between them)");
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("codegraph: " + discovery.Projects.Count + " project(s) to load");
+        foreach (DiscoveredProject project in discovery.Projects)
+        {
+            Console.WriteLine(
+                "  " + (project.IsTest ? "test   " : "source ") + project.RelativePath
+                + "  (" + project.Reason + ")");
+        }
+
+        if (discovery.ExcludedProjects.Count > 0)
+        {
+            Console.WriteLine("codegraph: " + discovery.ExcludedProjects.Count + " tracked project(s) not loaded");
+            foreach (string excluded in discovery.ExcludedProjects)
+            {
+                Console.WriteLine("  " + excluded);
+            }
+        }
+
+        if (discovery.Warnings.Count > 0)
+        {
+            Console.WriteLine("codegraph: " + discovery.Warnings.Count + " warning(s)");
+            foreach (string warning in discovery.Warnings)
+            {
+                Console.WriteLine("  " + warning);
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine(
+            "codegraph: discovery needs no configuration; add codegraph.json for include, exclude, "
+            + "testProjects, tfm or map.");
+        return 0;
+    }
+
+    private static async Task<int> EmitAsync(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
+    {
+        if (discovery.Projects.Count == 0)
+        {
+            return Error(
+                "no projects discovered under " + root + ", so there is nothing to map. Run "
+                + "`codegraph --list-projects` to see what discovery looked at; add a codegraph.json "
+                + "if the projects you want are excluded, or a root solution that lists them.");
+        }
+
         // The map is built from the index. A new file that is still untracked would be missing
         // from it, and both emit and status would call the result current; the pre-commit hook
         // would then fail after a gate run. Refuse here instead, before any project loads.
-        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(root);
+        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(root, scope);
         if (untracked.Count > 0)
         {
             Console.Error.WriteLine(
@@ -140,31 +289,57 @@ public static class Program
             return 2;
         }
 
-        string mapPath = options.Map ?? DefaultMapPath;
+        string mapPath;
+        try
+        {
+            mapPath = InRepository(root, "--out", options.Map ?? scope.MapPath);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
         string output = Path.Combine(root, mapPath.Replace('/', Path.DirectorySeparatorChar));
         Stopwatch wall = Stopwatch.StartNew();
 
-        using CodeGraphSession session = await CodeGraphSession
-            .OpenAsync(root, options.Tfm ?? CodeGraphSession.DefaultTfm)
-            .ConfigureAwait(false);
+        // Which projects were unrestored before the load, so a failure afterwards can say what the
+        // automatic restore did rather than guessing.
+        IReadOnlyList<string> missingBefore = ProjectsWithoutAssets(root, discovery.Projects);
+
+        CodeGraphSession? opened;
+        try
+        {
+            opened = await CodeGraphSession
+                .OpenAsync(
+                    root,
+                    discovery.Projects,
+                    new SessionOptions(options.Tfm ?? scope.Tfm, !options.NoRestore))
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            // Zero projects loaded, or assets missing under --no-restore: a load error, not a crash.
+            // The session's message already names the projects and both remedies.
+            return Error(exception.Message);
+        }
+
+        using CodeGraphSession session = opened;
 
         EmitResult result = await RoslynGraph
-            .EmitAsync(session, root, options.AllEdges)
+            .EmitAsync(session, root, scope, options.AllEdges)
             .ConfigureAwait(false);
 
         if (result.CompilationErrors > 0)
         {
             Console.Error.WriteLine(
-                "codegraph: the scoped projects do not compile (" + result.CompilationErrors
+                "codegraph: the loaded projects do not compile (" + result.CompilationErrors
                 + " error(s)); refusing to write a map from an unresolved tree.");
             foreach (string sample in result.CompilationErrorSamples)
             {
                 Console.Error.WriteLine("  " + sample);
             }
 
-            Console.Error.WriteLine(
-                "codegraph: run `dotnet restore Jackcess.slnx`, then retry. A fresh worktree without "
-                + "obj/project.assets.json is the usual cause.");
+            ReportAssets(session, missingBefore, options.NoRestore);
             return 2;
         }
 
@@ -178,10 +353,10 @@ public static class Program
         File.WriteAllText(output, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         wall.Stop();
 
+        string framework = options.Tfm ?? scope.Tfm ?? "auto-selected per project";
         Console.WriteLine(
-            "codegraph: " + session.Solution.Projects.Count() + " project(s), pinned to "
-            + (options.Tfm ?? CodeGraphSession.DefaultTfm)
-            + ", loaded in " + session.LoadSeconds.ToString("F1") + " s");
+            "codegraph: " + session.Solution.Projects.Count() + " project(s) loaded, target framework "
+            + framework + ", in " + session.LoadSeconds.ToString("F1") + " s");
         foreach ((string project, int types) in result.TypesPerProject.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
             Console.WriteLine("  " + project + ": " + types + " type(s)");
@@ -190,7 +365,7 @@ public static class Program
         Console.WriteLine(
             "codegraph: " + result.TypeNodes + " type node(s), " + result.FileNodes + " file node(s), "
             + result.AllEdges + " edge(s) all / " + result.CrossFileEdges + " cross-file, "
-            + result.Tests + " test(s) (" + result.TestsWithTypes + " naming a src/ type, "
+            + result.Tests + " test(s) (" + result.TestsWithTypes + " naming a mapped type, "
             + result.TestTypePairs + " pair(s))");
         Console.WriteLine(
             "codegraph: wrote " + mapPath + " (" + Encoding.UTF8.GetByteCount(text) + " bytes) in "
@@ -201,7 +376,7 @@ public static class Program
                 .OrderBy(pair => pair.Key, StringComparer.Ordinal)
                 .Select(pair => pair.Key + " " + pair.Value.ToString("F1") + " s")));
         Console.WriteLine(
-            "codegraph: " + result.CompilationErrors + " compilation error(s) in the scoped projects");
+            "codegraph: " + result.CompilationErrors + " compilation error(s) in the loaded projects");
 
         if (result.WorkspaceFailures.Count > 0)
         {
@@ -216,25 +391,37 @@ public static class Program
         return 0;
     }
 
-    private static int Check(string root, Options options)
+    private static int Check(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
     {
         if (options.Staged && options.Head)
         {
             return UsageError("--staged and --head are mutually exclusive");
         }
 
+        string mapPath;
+        try
+        {
+            mapPath = InRepository(root, "--map", options.Map ?? scope.MapPath);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
         bool staged = options.Staged;
-        string mapPath = options.Map ?? DefaultMapPath;
         string? text = staged
             ? GitBlobs.ReadFromIndex(root, mapPath)
             : GitBlobs.ReadAtHead(root, mapPath);
 
         if (text == null)
         {
-            Console.Error.WriteLine(
-                "codegraph: no map at " + mapPath + " in " + (staged ? "the index" : "HEAD")
+            return Error(
+                "no map at " + mapPath + " in " + (staged ? "the index" : "HEAD")
                 + "; run: codegraph emit --out " + mapPath);
-            return 2;
         }
 
         ImplMapDocument document;
@@ -244,20 +431,19 @@ public static class Program
         }
         catch (InvalidDataException exception)
         {
-            Console.Error.WriteLine("codegraph: " + mapPath + ": " + exception.Message);
-            return 2;
+            return Error(mapPath + ": " + exception.Message);
         }
 
         IReadOnlyDictionary<string, string> tree = staged
-            ? GitBlobs.Index(root)
-            : GitBlobs.TreeAtHead(root);
+            ? GitBlobs.Index(root, scope)
+            : GitBlobs.TreeAtHead(root, scope);
 
-        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(document, tree, options.File);
+        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(document, tree, options.File, scope);
         if (drift.Count == 0)
         {
             Console.WriteLine(
                 "codegraph: map matches " + tree.Count + " source file(s) in "
-                + (staged ? "the index" : "HEAD"));
+                + (staged ? "the index" : "HEAD") + " across " + discovery.Projects.Count + " project(s)");
             return 0;
         }
 
@@ -274,14 +460,26 @@ public static class Program
         return 1;
     }
 
-    private static int Status(string root, Options options)
+    private static int Status(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
     {
-        string mapPath = options.Map ?? DefaultMapPath;
+        string mapPath;
+        try
+        {
+            mapPath = InRepository(root, "--map", options.Map ?? scope.MapPath);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
         string path = Path.Combine(root, mapPath.Replace('/', Path.DirectorySeparatorChar));
         if (!File.Exists(path))
         {
-            Console.Error.WriteLine("codegraph: no map at " + mapPath + "; run: codegraph emit");
-            return 2;
+            return Error("no map at " + mapPath + "; run: codegraph emit");
         }
 
         ImplMapDocument document;
@@ -291,17 +489,17 @@ public static class Program
         }
         catch (InvalidDataException exception)
         {
-            Console.Error.WriteLine("codegraph: " + mapPath + ": " + exception.Message);
-            return 2;
+            return Error(mapPath + ": " + exception.Message);
         }
 
-        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(root);
-        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(document, tree);
-        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(root);
+        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(root, scope);
+        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(document, tree, null, scope);
+        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(root, scope);
         if (drift.Count == 0 && untracked.Count == 0)
         {
             Console.WriteLine(
-                "codegraph: map is up to date with the working tree (" + tree.Count + " source file(s))");
+                "codegraph: map is up to date with the working tree (" + tree.Count + " source file(s) in "
+                + discovery.Projects.Count + " project(s))");
             return 0;
         }
 
@@ -340,7 +538,11 @@ public static class Program
         return 1;
     }
 
-    private static int Query(string root, Options options)
+    private static int Query(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
     {
         string? symbol = options.Symbol ?? options.Positional.FirstOrDefault();
         if (string.IsNullOrWhiteSpace(symbol))
@@ -348,12 +550,20 @@ public static class Program
             return UsageError("query requires a type or file name");
         }
 
-        string mapPath = options.Map ?? DefaultMapPath;
+        string mapPath;
+        try
+        {
+            mapPath = InRepository(root, "--map", options.Map ?? scope.MapPath);
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
         string path = Path.Combine(root, mapPath.Replace('/', Path.DirectorySeparatorChar));
         if (!File.Exists(path))
         {
-            Console.Error.WriteLine("codegraph: no map at " + mapPath + "; run: codegraph emit");
-            return 2;
+            return Error("no map at " + mapPath + "; run: codegraph emit");
         }
 
         ImplMapDocument document;
@@ -363,11 +573,14 @@ public static class Program
         }
         catch (InvalidDataException exception)
         {
-            Console.Error.WriteLine("codegraph: " + mapPath + ": " + exception.Message);
-            return 2;
+            return Error(mapPath + ": " + exception.Message);
         }
 
-        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(document, GitBlobs.WorkingTree(root));
+        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(
+            document,
+            GitBlobs.WorkingTree(root, scope),
+            null,
+            scope);
         if (drift.Count > 0)
         {
             Console.WriteLine(
@@ -380,7 +593,12 @@ public static class Program
         return matches.Count == 0 ? 1 : 0;
     }
 
-    private static async Task<int> CallersAsync(string root, Options options)    {
+    private static async Task<int> CallersAsync(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
+    {
         if (string.IsNullOrWhiteSpace(options.Symbol))
         {
             return UsageError("callers requires --symbol <name>");
@@ -392,8 +610,15 @@ public static class Program
             return UsageError("--depth must be between 1 and 8");
         }
 
-        string tfm = options.Tfm ?? CodeGraphSession.DefaultTfm;
-        string cacheKey = CallerCacheKey(root, tfm, options.Symbol, depth);
+        if (discovery.Projects.Count == 0)
+        {
+            return Error(
+                "no projects discovered, so there is nothing to search. Run "
+                + "`codegraph --list-projects` to see what discovery looked at.");
+        }
+
+        string? requestedTfm = options.Tfm ?? scope.Tfm;
+        string cacheKey = CallerCacheKey(root, scope, discovery.Projects, requestedTfm, options.Symbol, depth);
         string cachePath = Path.Combine(CallerCacheDirectory(), cacheKey + ".txt");
 
         if (!options.NoCache && File.Exists(cachePath))
@@ -404,7 +629,19 @@ public static class Program
         }
 
         Stopwatch wall = Stopwatch.StartNew();
-        using CodeGraphSession session = await CodeGraphSession.OpenAsync(root, tfm).ConfigureAwait(false);
+        CodeGraphSession? opened;
+        try
+        {
+            opened = await CodeGraphSession
+                .OpenAsync(root, discovery.Projects, new SessionOptions(requestedTfm, !options.NoRestore))
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return Error(exception.Message);
+        }
+
+        using CodeGraphSession session = opened;
         IReadOnlyList<CallerSite> sites = await RoslynGraph
             .FindCallersAsync(session, root, options.Symbol, depth)
             .ConfigureAwait(false);
@@ -434,7 +671,12 @@ public static class Program
         if (!options.NoCache)
         {
             Directory.CreateDirectory(CallerCacheDirectory());
-            File.WriteAllText(cachePath, rendered, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            // Write then rename: a second run reading the cache while this one writes must never see
+            // half an entry and replay it as an answer.
+            string temporary = cachePath + "." + Environment.ProcessId + ".tmp";
+            File.WriteAllText(temporary, rendered, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(temporary, cachePath, overwrite: true);
         }
 
         return 0;
@@ -446,14 +688,31 @@ public static class Program
     }
 
     /// <summary>
-    /// Keys the query cache on the pinned framework, the query, and the identity of every tracked
-    /// source file as the working tree has it. A stale cache would answer for code that is gone.
+    /// Keys the query cache on the resolved scope, the discovered projects, the requested framework,
+    /// the query, and the identity of every tracked source file as the working tree has it. A cache
+    /// entry computed under another scope, or answering for code that is gone, would be a lie.
     /// </summary>
-    private static string CallerCacheKey(string root, string tfm, string symbol, int depth)
+    private static string CallerCacheKey(
+        string root,
+        SourceScope scope,
+        IReadOnlyList<DiscoveredProject> projects,
+        string? tfm,
+        string symbol,
+        int depth)
     {
         StringBuilder key = new();
-        key.Append(tfm).Append('\n').Append(depth).Append('\n').Append(symbol).Append('\n');
-        foreach (string path in GitBlobs.TrackedPaths(root))
+        key.Append(scope.ConfigHash).Append('\n')
+            .Append(tfm ?? "(auto)").Append('\n')
+            .Append(depth).Append('\n')
+            .Append(symbol).Append('\n');
+
+        foreach (DiscoveredProject project in projects)
+        {
+            key.Append(project.RelativePath)
+                .Append(project.IsTest ? "=test\n" : "=source\n");
+        }
+
+        foreach (string path in GitBlobs.TrackedPaths(root, scope))
         {
             FileInfo info = new(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)));
             key.Append(path).Append('=')
@@ -463,6 +722,115 @@ public static class Program
 
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString()));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>Returns the discovered projects that have never been restored.</summary>
+    /// <remarks>
+    /// The session restores these itself; this list exists so the refusal path can name them instead
+    /// of pointing at one repository's solution file.
+    /// </remarks>
+    private static IReadOnlyList<string> ProjectsWithoutAssets(
+        string root,
+        IReadOnlyList<DiscoveredProject> projects)
+    {
+        List<string> missing = new();
+        foreach (DiscoveredProject project in projects)
+        {
+            string directory = Path.GetDirectoryName(project.RelativePath.Replace('/', Path.DirectorySeparatorChar))
+                ?? string.Empty;
+            string assets = Path.Combine(root, directory, "obj", "project.assets.json");
+            if (!File.Exists(assets))
+            {
+                missing.Add(project.RelativePath);
+            }
+        }
+
+        return missing;
+    }
+
+    /// <summary>
+    /// Explains the restore state after a failed load, naming projects rather than one repository's
+    /// solution file: which projects still have no <c>obj/project.assets.json</c> and what to do, or
+    /// that the automatic restore ran and the failure is something else.
+    /// </summary>
+    private static void ReportAssets(
+        CodeGraphSession session,
+        IReadOnlyList<string> missingBefore,
+        bool noRestore)
+    {
+        List<string> stillMissing = new();
+        foreach (DiscoveredProject project in session.ProjectsMissingAssets)
+        {
+            stillMissing.Add(project.RelativePath);
+        }
+
+        if (stillMissing.Count == 0 && noRestore)
+        {
+            stillMissing.AddRange(missingBefore);
+        }
+
+        if (stillMissing.Count == 0)
+        {
+            if (missingBefore.Count > 0)
+            {
+                Console.Error.WriteLine(
+                    "codegraph: `dotnet restore` was run for " + missingBefore.Count
+                    + " project(s) that had no obj/project.assets.json before this run; if they still "
+                    + "fail to load, the restore did not produce a usable build. Run "
+                    + "`dotnet restore <project>` yourself to see why.");
+            }
+
+            return;
+        }
+
+        Console.Error.WriteLine(
+            "codegraph: " + stillMissing.Count + " project(s) have no obj/project.assets.json:");
+        foreach (string project in stillMissing)
+        {
+            Console.Error.WriteLine("  " + project);
+        }
+
+        Console.Error.WriteLine(noRestore
+            ? "codegraph: run `dotnet restore <project>` for those, or re-run without --no-restore so "
+                + "codegraph restores them automatically."
+            : "codegraph: codegraph restored them on this run and they still have no assets, so run "
+                + "`dotnet restore <project>` yourself to see the restore error.");
+    }
+
+    /// <summary>
+    /// Resolves a command-line path against the repository root and refuses one that leaves it, so a
+    /// run can never read or write outside the checkout it was started in.
+    /// </summary>
+    /// <exception cref="ArgumentException">The value is rooted or resolves outside the repository.</exception>
+    private static string InRepository(string root, string option, string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+
+        if (Path.IsPathRooted(value) || value.StartsWith('/') || value.StartsWith('\\'))
+        {
+            throw new ArgumentException(
+                option + " must be a repository-relative path, not '" + value + "'");
+        }
+
+        string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        string full = Path.GetFullPath(Path.Combine(rootFull, value));
+        if (!full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(option + " '" + value + "' resolves outside the repository");
+        }
+
+        return SourceScope.ToSlashPath(Path.GetRelativePath(rootFull, full));
+    }
+
+    private static string Join(IReadOnlyList<string> values)
+    {
+        return values.Count == 0 ? "(none)" : string.Join(", ", values);
+    }
+
+    private static int Error(string message)
+    {
+        Console.Error.WriteLine("codegraph: " + message);
+        return 2;
     }
 
     private static int UsageError(string message)
@@ -485,7 +853,13 @@ public static class Program
 
         public bool NoCache { get; private set; }
 
+        public bool NoRestore { get; private set; }
+
+        public bool ListProjects { get; private set; }
+
         public string? Map { get; private set; }
+
+        public string? Config { get; private set; }
 
         public string? Tfm { get; private set; }
 
@@ -528,8 +902,17 @@ public static class Program
                         options.NoCache = true;
                         break;
 
+                    case "--no-restore":
+                        options.NoRestore = true;
+                        break;
+
+                    case "--list-projects":
+                        options.ListProjects = true;
+                        break;
+
                     case "--out":
                     case "--map":
+                    case "--config":
                     case "--tfm":
                     case "--file":
                     case "--symbol":
@@ -546,6 +929,10 @@ public static class Program
                             case "--out":
                             case "--map":
                                 options.Map = value;
+                                break;
+
+                            case "--config":
+                                options.Config = value.Replace('\\', '/');
                                 break;
 
                             case "--tfm":

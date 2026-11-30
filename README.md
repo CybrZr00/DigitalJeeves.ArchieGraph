@@ -1,31 +1,40 @@
 # DigitalJeeves.ArchieGraph (`codegraph`)
 
-A .NET 10 command-line tool that uses Roslyn to build an **implementation map** of a C# repository:
+A .NET command-line tool that uses Roslyn to build an **implementation map** of a C# repository:
 types, files, the edges between them, and the tests that exercise them. The map is written as
 canonical JSON (`docs/impl-map.json` by default) and checked against git, so it can be committed
 alongside the code and kept current by a pre-commit hook.
 
-## Origin
+Nothing about the repository layout is hardcoded. The tool reads the repository through git and the
+`.csproj` files, works out which projects are source and which are tests, and maps the C# files it
+tracks. The same binary works on a flat single-project repository, a `src/` + `tests/` repository and
+a monorepo with several solutions. An optional `codegraph.json` at the repository root overrides
+what discovery works out.
 
-This project is a straight lift of the `codegraph` tool from the
-[jackcess_net10](https://github.com/Ariche2/jackcess_net10) repository. The original code is at
-[`tools/codegraph`](https://github.com/Ariche2/jackcess_net10/tree/main/tools/codegraph). That is
-why it is still pinned to the Jackcess layout described below.
+## How projects are discovered
 
-## Scope
+1. **Find.** Every tracked `*.csproj` is a candidate. `git ls-files` is used, so `.gitignore` is
+   respected and `bin/` and `obj/` are skipped automatically; a project that exists only as a build
+   artifact is never loaded. If exactly one `.sln` or `.slnx` sits at the repository root, the
+   candidates are narrowed to the projects it lists - any tracked project it omits is reported and
+   not loaded. With zero or several root solutions every tracked project is used, because there is
+   no defensible way to choose between them.
+2. **Classify.** A project is a **test project** if, in this order: a `testProjects` glob in
+   `codegraph.json` names it; its `.csproj` sets `IsTestProject` to true; it has a
+   `PackageReference` to `Microsoft.NET.Test.Sdk`, `xunit*`, `NUnit*` or `MSTest*`; or its name ends
+   in `.Tests` or `.Test`. Everything else is **source**. The evidence used for each project is
+   printed by `--list-projects`.
+3. **Scope.** The map follows every tracked `*.cs` file plus the project and build files whose
+   contents change what the map should contain (`*.csproj`, `*.sln`, `*.slnx`,
+   `Directory.Build.props`, `Directory.Packages.props`), minus anything an `exclude` glob covers.
+   Project files appear in the drift check but never become graph nodes.
 
-The tool is currently pinned to the Jackcess repository layout. It loads exactly these projects,
-relative to the repository root, and fails if any is missing:
+A multi-target project is loaded once, under one target framework: the one named by `--tfm` (or by
+`tfm` in the configuration), and otherwise the highest framework that project targets. Two projects
+with the same file name in different directories stay separate.
 
-| Project | Role |
-|---|---|
-| `src/Jackcess/Jackcess.csproj` | Source |
-| `src/Jackcess.Data/Jackcess.Data.csproj` | Source |
-| `tests/Jackcess.Tests/Jackcess.Tests.csproj` | Tests |
-| `tests/Jackcess.Data.Tests/Jackcess.Data.Tests.csproj` | Tests |
-
-Only files under `src/` and `tests/` are mapped. Multi-target projects are pinned to one target
-framework (`net10.0` by default, change with `--tfm`) so nodes and callers are not duplicated.
+A project that fails to load is reported as a warning and the rest still emit; the run only fails
+when no project loads at all.
 
 ## Requirements
 
@@ -33,7 +42,10 @@ framework (`net10.0` by default, change with `--tfm`) so nodes and callers are n
   `MSBuildLocator`, which needs a matching MSBuild installed on the machine that runs the tool.
 - `git` on `PATH`. The tool must be run from inside the target repository's work tree. It finds
   the root with `git rev-parse --show-toplevel`.
-- The target repository restored (`dotnet restore Jackcess.slnx`) before `emit` or `callers`.
+- A restored repository is **not** required: if a discovered project has no
+  `obj/project.assets.json`, the tool prints which projects are missing assets and runs
+  `dotnet restore` for them once, then loads them. Pass `--no-restore` to turn that off and get an
+  error naming the same projects and both remedies instead.
 
 ## Build
 
@@ -48,22 +60,25 @@ dotnet test DigitalJeeves.ArchieGraph.slnx
 ```
 
 The test project, `DigitalJeeves.ArchieGraph.Tests`, compiles `ImplMap.cs`, `ManifestCheck.cs`,
-`MapQuery.cs` and `GitBlobs.cs` as linked sources. It does not reference the tool, so Roslyn and
-MSBuild are never loaded in the test host.
+`MapQuery.cs`, `GitBlobs.cs`, `GitProcess.cs`, `SourceScope.cs`, `ProjectDiscovery.cs` and
+`TargetFrameworkName.cs` as linked sources. Those four new files hold no Roslyn, so discovery, the
+scope rules, the git plumbing and the target-framework ordering can be tested against real
+throwaway repositories. The test project never references the tool, so Roslyn and MSBuild are never
+loaded in the test host.
 
-- Unit tests cover the map's canonical form and invariants, the drift check and `query`'s ranking
-  and report. They need nothing installed.
-- `GitBlobsTests` are tagged `Category=RequiresGit`. They create throwaway repositories under the
-  temp directory and need `git` on `PATH`. On a machine without git, run the rest with:
+- Unit tests cover the map's canonical form and invariants, the drift check, `query`'s ranking and
+  report, configuration parsing and glob matching. They need nothing installed.
+- The tests tagged `Category=RequiresGit` (`GitBlobsTests`, `GitProcessTests`, `SourceScopeTests`,
+  `ProjectDiscoveryTests`) create throwaway repositories under the temp directory and need `git` on
+  `PATH`. On a machine without git, run the rest with:
 
   ```powershell
   dotnet test DigitalJeeves.ArchieGraph.slnx --filter "Category!=RequiresGit"
   ```
 
 Project loading and extraction (`CodeGraphSession`, `RoslynGraph`) and the command-line host
-(`Program`) are deliberately not unit tested. Testing them needs a Jackcess-shaped fixture
-repository and MSBuild registered once per process, so it belongs in a separate integration
-project.
+(`Program`) are deliberately not unit tested. Testing them needs a fixture repository and MSBuild
+registered once per process, so it belongs in a separate integration project.
 
 ## Usage
 
@@ -75,14 +90,136 @@ dotnet run --project <path-to>/DigitalJeeves.ArchieGraph.csproj -c Release -- <c
 
 | Command | What it does |
 |---|---|
-| `emit [--out docs/impl-map.json] [--tfm net10.0] [--all-edges]` | Loads the projects and writes the map. Refuses if any source file under `src/` or `tests/` is untracked, because the map is built from the git index. |
+| `emit [--out <path>] [--tfm <moniker>] [--all-edges] [--no-restore]` | Discovers and loads the projects and writes the map. Refuses if a source file the map tracks is untracked, because the map is built from the git index. |
 | `check [--staged \| --head] [--file <path>] [--map <path>]` | Compares the map with the staged index (`--staged`) or `HEAD` (`--head`, the default). |
 | `status [--map <path>]` | Compares the map with the working tree and reports how many files it is behind. |
 | `query <name> [--limit N] [--map <path>]` | Reports one type or file from the map: declaration, edges and tests. Doesn't use Roslyn and is fast. |
-| `callers --symbol <name> [--depth N] [--tfm net10.0] [--no-cache]` | Live Roslyn query for callers of a type or member, with `file:line`. Depth 1 is direct callers only (maximum 8). |
+| `callers --symbol <name> [--depth N] [--tfm <moniker>] [--no-cache] [--no-restore]` | Live Roslyn query for callers of a type or member, with `file:line`. Depth 1 is direct callers only (maximum 8). |
+| `--list-projects [--config <path>]` | Prints what discovery found, without loading anything. |
 
-`callers` results are cached under `%TEMP%/codegraph-cache/callers`. The cache key includes every
-tracked source file's identity, so editing the code invalidates it. Pass `--no-cache` to bypass it.
+Common options:
+
+| Option | Meaning |
+|---|---|
+| `--config <path>` | Read a configuration file other than `codegraph.json`. The default file is optional; a named file that exists nowhere is an error. |
+| `--tfm <moniker>` | Prefer this target framework for multi-target projects. The default is per project: the highest framework it targets. |
+| `--no-restore` | Do not restore projects that have no `obj/project.assets.json`. |
+
+`--out`, `--map` and `--config` must point inside the repository; a value that resolves outside it
+is refused and nothing is read or written.
+
+### Seeing what will be loaded
+
+`--list-projects` is the zero-setup sanity check. It prints the resolved scope, the root solutions
+considered, every project with its role and the evidence for that role, the projects left out, any
+warnings, then exits 0 without loading a project or locating MSBuild:
+
+```text
+codegraph: scope
+  config:       codegraph.json (optional)
+  map:          docs/impl-map.json
+  tfm:          (auto: the highest each project targets)
+  exclude:      (none)
+  include:      (none)
+  testProjects: (none)
+  config hash:  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+codegraph: root solutions
+  DigitalJeeves.ArchieGraph.slnx
+
+codegraph: 2 project(s) to load
+  test   DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
+  source DigitalJeeves.ArchieGraph.csproj  (no test evidence)
+```
+
+`config` says where the scope came from (`codegraph.json` when it is optional and absent, or the
+`--config` path you named), and the hash changes as soon as the contents do. The sample above is
+this repository's own output: no configuration file exists here.
+
+## `codegraph.json`
+
+Discovery needs no configuration. When it guesses wrong, add `codegraph.json` at the repository
+root (or name a different file with `--config`). Every key is optional:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `exclude` | string array of globs | Repository-relative paths that are not part of the map. An excluded directory is neither mapped, nor drift, nor loaded as a project. |
+| `include` | string array of globs | Narrows project discovery to projects matching at least one glob. An `exclude` glob wins over an `include` glob. |
+| `testProjects` | string array of globs | Forces matching projects to be test projects, for a test project that has neither a test SDK package reference nor a `.Tests` suffix. |
+| `tfm` | string | The target framework to prefer, as `--tfm` would name it. Omit it to let each project pick its highest. |
+| `map` | string | The map path, as `--map` would name it. Defaults to `docs/impl-map.json`. |
+
+Keys are read case-insensitively, comments and trailing commas are allowed, and an unknown key is an
+error rather than something to ignore - `"excludes"` silently doing nothing would leave you certain a
+directory was out of scope when it was not.
+
+Glob syntax, matched ordinally on slash-separated repository-relative paths (so `Src/` and `src/`
+are different directories):
+
+| Pattern | Matches |
+|---|---|
+| `*` | Any run of characters except `/` |
+| `**` | Any run including `/`; `**/` also matches zero directories |
+| `?` | One character except `/` |
+| `samples/` | The `samples/` directory and everything under it |
+
+A bad glob is refused with a message naming it: empty, rooted (`/src`), containing a backslash,
+containing `//`, or containing a `..` segment. So is a blank `tfm`, a rooted or `..`-containing
+`map`, a value of the wrong JSON type, and a file larger than 64 KiB. The configuration is read from
+the working tree, then the index, then `HEAD`, so `check --staged` and `check --head` apply the same
+scope as `emit`.
+
+### A flat single-project repository
+
+`src/Calculator/Calculator.csproj` is source, `Calculator.Tests.csproj` sits next to it. Discovery
+already gets this right, so the file may only be needed to move the map:
+
+```json
+{
+  "map": "docs/graph.json"
+}
+```
+
+### A monorepo with samples
+
+`src/**` holds the real projects, `samples/**` and `tools/**` hold things the map should ignore:
+
+```json
+{
+  "exclude": ["samples/", "tools/scratch/*.cs"],
+  "include": ["src/**/*.csproj"]
+}
+```
+
+### A forced test project
+
+The test project is called `EndToEnd` and uses a custom test harness, so no heuristic recognises it:
+
+```json
+{
+  "testProjects": ["test/EndToEnd/EndToEnd.csproj"]
+}
+```
+
+Its types then stop appearing as call targets and its `[Test]`, `[Fact]` and `[TestMethod]` methods
+are recorded as tests.
+
+## What the map contains
+
+- A **type node** for every type declared in a source project, with its declaring file, line and
+  visibility.
+- A **file node** for every tracked C# file in scope.
+- An **edge** per referenced type, distinct, either cross-file (the default) or all edges
+  (`--all-edges`).
+- A **test** per xunit `[Fact]`/`[Theory]`, NUnit `[Test]`/`[TestCase*]` or MSTest
+  `[TestMethod*]`/`[DataTestMethod]` method in a test project, listing the source types its body
+  names. Hints, not coverage.
+
+Output is deterministic: two emits over the same tree are byte-identical.
+
+`callers` results are cached under `%TEMP%/codegraph-cache/callers`. The cache key includes the
+configuration hash, the discovered projects, the requested framework and every tracked source file's
+identity, so editing the code or the configuration invalidates it. Pass `--no-cache` to bypass it.
 
 ### Exit codes
 
@@ -90,13 +227,21 @@ tracked source file's identity, so editing the code invalidates it. Pass `--no-c
 |---|---|
 | `0` | The map matches, or the write succeeded |
 | `1` | The map has drifted or is behind |
-| `2` | Usage, git or project-load error |
+| `2` | Usage, git, configuration or project-load error |
 
 ## How freshness is tracked
 
 The map records each source file's **git blob OID**, not a hash of its bytes.
 `git hash-object --path` applies the same clean filters and `.gitattributes` normalisation as
-`git add`, so a different `core.autocrlf` setting doesn't make every file look changed.
+`git add`, so a different `core.autocrlf` setting doesn't make every file look changed. Adding or
+editing a project file is drift for the same reason: it changes what the map should contain.
+
+## Trust boundary
+
+Loading a project means running its MSBuild imports, which can execute arbitrary code. Only run the
+tool on repositories you trust. Discovery narrows what is loadable to projects git tracks inside the
+checkout, and drops a solution entry that leaves the repository or names an untracked project, but
+it cannot make an untrusted `.csproj` safe.
 
 ## License
 
