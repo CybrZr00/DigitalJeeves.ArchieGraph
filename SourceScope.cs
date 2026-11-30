@@ -59,14 +59,21 @@ public sealed class SourceScope
     private static readonly string[] KnownKeys = { "exclude", "include", "testProjects", "tfm", "map" };
 
     /// <summary>The git pathspec prefilter; see <see cref="Pathspecs"/>.</summary>
+    /// <remarks>
+    /// Every entry starts with <c>*</c> on purpose. git matches a pathspec that contains no wildcard
+    /// as a literal path (or a leading directory), so a bare <c>Directory.Build.props</c> would only
+    /// ever find the root copy and a nested <c>src/Directory.Build.props</c> would silently vanish
+    /// from the index read while still appearing at HEAD, which hashes its whole tree. A non-magic
+    /// <c>*</c> matches across <c>/</c>, so this list finds the file at any depth.
+    /// </remarks>
     private static readonly string[] PathspecList =
     {
         "*.cs",
         "*.csproj",
         "*.sln",
         "*.slnx",
-        "Directory.Build.props",
-        "Directory.Packages.props",
+        "*Directory.Build.props",
+        "*Directory.Packages.props",
     };
 
     private readonly string? _tfm;
@@ -126,14 +133,22 @@ public sealed class SourceScope
     public string ConfigHash => _configHash;
 
     /// <summary>
-    /// The git pathspecs that prefilter every tree read: <c>*.cs</c> plus the five project and build
-    /// file names, each matching at any depth.
+    /// The git pathspecs that prefilter every tree read: <c>*.cs</c> plus the project and build file
+    /// names, each matching at any depth.
     /// </summary>
     /// <remarks>
-    /// This is a prefilter only. git's non-magic pathspecs match by prefix, so <c>Directory.Build.props</c>
-    /// also matches longer names, and git knows nothing about <c>exclude</c>; the code filter
-    /// (<see cref="IsSource"/>) is what decides. Both halves must agree, which is why this list and
-    /// <see cref="IsTrackableFile"/> live in the same file.
+    /// <para>
+    /// This is a prefilter only. git's non-magic pathspecs match by prefix and treat a wildcard-free
+    /// entry as a literal path, so every entry carries a leading <c>*</c> (which crosses <c>/</c>) to
+    /// reach nested copies: <c>*Directory.Build.props</c> finds <c>src/Directory.Build.props</c>,
+    /// which a bare <c>Directory.Build.props</c> would not.
+    /// </para>
+    /// <para>
+    /// Because the match is a prefilter it is allowed to be too wide: <c>*Directory.Build.props</c>
+    /// also matches <c>src/FooDirectory.Build.props</c>, and git knows nothing about <c>exclude</c>.
+    /// The code filter (<see cref="IsSource"/>) is what decides. Both halves must agree, which is why
+    /// this list and <see cref="IsTrackableFile"/> live in the same file.
+    /// </para>
     /// </remarks>
     public IReadOnlyList<string> Pathspecs => PathspecList;
 

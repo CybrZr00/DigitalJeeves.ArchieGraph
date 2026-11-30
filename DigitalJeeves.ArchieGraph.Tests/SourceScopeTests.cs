@@ -350,10 +350,21 @@ public sealed class SourceScopeParseTests
                 "*.csproj",
                 "*.sln",
                 "*.slnx",
-                "Directory.Build.props",
-                "Directory.Packages.props",
+                "*Directory.Build.props",
+                "*Directory.Packages.props",
             },
             ScopeConfig.ParseText("{}").Pathspecs);
+    }
+
+    [Fact]
+    public void Pathspecs_EveryEntryCarriesAWildcardSoNestedCopiesMatch()
+    {
+        // git treats a wildcard-free pathspec as a literal path, so a bare "Directory.Build.props"
+        // would only ever select the root copy and a nested one would silently drop out of the
+        // index read while still appearing at HEAD.
+        Assert.All(
+            ScopeConfig.ParseText("{}").Pathspecs,
+            pathspec => Assert.Contains("*", pathspec, StringComparison.Ordinal));
     }
 }
 
@@ -832,6 +843,39 @@ public sealed class SourceScopeLoadTests : IDisposable
 
         Assert.Contains("a//b", exception.Message, StringComparison.Ordinal);
         Assert.Contains(ConfigPath, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Load_NestedBuildFiles_AppearInBothTheIndexReadAndHead()
+    {
+        // F3.15: a wildcard-free "Directory.Build.props" pathspec matches only the root copy, so a
+        // nested copy appeared at HEAD (which hashes the whole tree) and vanished from the index
+        // read. The two tree reads must agree, or every nested build file looks like drift.
+        _repo.Write("Directory.Build.props", "<Project />\n");
+        _repo.Write("src/Directory.Build.props", "<Project />\n");
+        _repo.Write("src/Directory.Packages.props", "<Project />\n");
+        _repo.Write("src/Lib/Lib.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n");
+        _repo.Write("src/Lib/readme.md", "not mapped\n");
+        _repo.Add();
+        _repo.Commit("nested build files");
+
+        SourceScope scope = SourceScope.Load(_repo.Root);
+
+        string[] expected =
+        {
+            "Directory.Build.props",
+            "src/Directory.Build.props",
+            "src/Directory.Packages.props",
+            "src/Lib/Lib.csproj",
+        };
+
+        Assert.Equal(
+            expected,
+            GitBlobs.Index(_repo.Root, scope).Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(
+            expected,
+            GitBlobs.TreeAtHead(_repo.Root, scope).Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(expected, GitBlobs.TrackedPaths(_repo.Root, scope));
     }
 
     [Fact]
