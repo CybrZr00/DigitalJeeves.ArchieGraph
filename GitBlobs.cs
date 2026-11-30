@@ -73,13 +73,20 @@ public static class GitBlobs
     /// <param name="root">The repository root.</param>
     /// <param name="scope">The scope that says which paths are in the map.</param>
     /// <returns>Repository-relative path to 40-hex OID, for every in-scope blob at <c>HEAD</c>.</returns>
+    /// <remarks>
+    /// This is the one read with no pathspec prefilter: <c>git ls-tree</c> matches its pathspecs
+    /// literally, so <c>*.cs</c> selects nothing and <c>:(glob)</c> magic is refused by the command
+    /// ("pathspec magic not supported"), which would silently report an empty tree for every nested
+    /// source file. The whole tree is cheap to walk, so <see cref="SourceScope.IsSource"/> is the
+    /// only filter here.
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">The repository has no <c>HEAD</c> tree.</exception>
     public static IReadOnlyDictionary<string, string> TreeAtHead(string root, SourceScope scope)
     {
         ArgumentNullException.ThrowIfNull(scope);
 
-        GitProcessResult result = Run(root, scope, "ls-tree", "-r", "-z", "HEAD");
+        GitProcessResult result = GitProcess.Run(root, "ls-tree", "-r", "-z", "HEAD");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-tree HEAD failed: " + result.Error.Trim());
@@ -122,7 +129,7 @@ public static class GitBlobs
     {
         ArgumentNullException.ThrowIfNull(scope);
 
-        GitProcessResult result = Run(root, scope, "ls-files", "--others", "--exclude-standard", "-z");
+        GitProcessResult result = RunScoped(root, scope, "ls-files", "--others", "--exclude-standard", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-files --others failed: " + result.Error.Trim());
@@ -152,7 +159,7 @@ public static class GitBlobs
     {
         ArgumentNullException.ThrowIfNull(scope);
 
-        GitProcessResult result = Run(root, scope, "ls-files", "-s", "-z");
+        GitProcessResult result = RunScoped(root, scope, "ls-files", "-s", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-files failed: " + result.Error.Trim());
@@ -235,7 +242,7 @@ public static class GitBlobs
     {
         ArgumentNullException.ThrowIfNull(scope);
 
-        GitProcessResult result = Run(root, scope, "diff-files", "--name-only", "-z");
+        GitProcessResult result = RunScoped(root, scope, "diff-files", "--name-only", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git diff-files failed: " + result.Error.Trim());
@@ -300,10 +307,14 @@ public static class GitBlobs
     }
 
     /// <summary>
-    /// Runs one git command filtered by the scope: the pathspec prefilter after <c>--</c>, so git
-    /// reports only the file kinds the map can hold, at any depth.
+    /// Runs one git command with the scope's pathspec prefilter after <c>--</c>, so git reports only
+    /// the file kinds the map can hold.
     /// </summary>
-    private static GitProcessResult Run(string root, SourceScope scope, params string[] arguments)
+    /// <remarks>
+    /// Only <c>git ls-files</c> and <c>git diff-files</c> take this form: both glob-match a pathspec
+    /// at any depth. It is a prefilter only, never the rule, so an over-wide match is harmless.
+    /// </remarks>
+    private static GitProcessResult RunScoped(string root, SourceScope scope, params string[] arguments)
     {
         List<string> all = new(arguments) { "--" };
         all.AddRange(scope.Pathspecs);
