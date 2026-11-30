@@ -1,3 +1,6 @@
 <Solution>
+  <Folder Name="/tests/">
+    <Project Path="DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj" />
+  </Folder>
   <Project Path="DigitalJeeves.ArchieGraph.csproj" />
 </Solution>

@@ -5,6 +5,13 @@ types, files, the edges between them, and the tests that exercise them. The map 
 canonical JSON (`docs/impl-map.json` by default) and checked against git, so it can be committed
 alongside the code and kept current by a pre-commit hook.
 
+## Origin
+
+This project is a straight lift of the `codegraph` tool from the
+[jackcess_net10](https://github.com/Ariche2/jackcess_net10) repository. The original code is at
+[`tools/codegraph`](https://github.com/Ariche2/jackcess_net10/tree/main/tools/codegraph). That is
+why it is still pinned to the Jackcess layout described below.
+
 ## Scope
 
 The tool is currently pinned to the Jackcess repository layout. It loads exactly these projects,
@@ -33,6 +40,30 @@ framework (`net10.0` by default, change with `--tfm`) so nodes and callers are n
 ```powershell
 dotnet build DigitalJeeves.ArchieGraph.slnx -c Release
 ```
+
+## Tests
+
+```powershell
+dotnet test DigitalJeeves.ArchieGraph.slnx
+```
+
+The test project, `DigitalJeeves.ArchieGraph.Tests`, compiles `ImplMap.cs`, `ManifestCheck.cs`,
+`MapQuery.cs` and `GitBlobs.cs` as linked sources. It does not reference the tool, so Roslyn and
+MSBuild are never loaded in the test host.
+
+- Unit tests cover the map's canonical form and invariants, the drift check and `query`'s ranking
+  and report. They need nothing installed.
+- `GitBlobsTests` are tagged `Category=RequiresGit`. They create throwaway repositories under the
+  temp directory and need `git` on `PATH`. On a machine without git, run the rest with:
+
+  ```powershell
+  dotnet test DigitalJeeves.ArchieGraph.slnx --filter "Category!=RequiresGit"
+  ```
+
+Project loading and extraction (`CodeGraphSession`, `RoslynGraph`) and the command-line host
+(`Program`) are deliberately not unit tested. Testing them needs a Jackcess-shaped fixture
+repository and MSBuild registered once per process, so it belongs in a separate integration
+project.
 
 ## Usage
 
