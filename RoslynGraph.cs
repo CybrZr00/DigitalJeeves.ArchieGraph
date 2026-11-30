@@ -102,6 +102,7 @@ public sealed class CodeGraphSession : IDisposable
     private readonly MSBuildWorkspace _workspace;
     private readonly string _root;
     private readonly IReadOnlyList<DiscoveredProject> _projects;
+    private readonly IReadOnlyList<DiscoveredProject> _loadedProjects;
     private readonly Dictionary<string, Compilation> _compilations = new(StringComparer.Ordinal);
 
     private CodeGraphSession(
@@ -109,12 +110,16 @@ public sealed class CodeGraphSession : IDisposable
         string root,
         Solution solution,
         IReadOnlyList<DiscoveredProject> projects,
+        IReadOnlyList<DiscoveredProject> loadedProjects,
+        IReadOnlyList<DiscoveredProject> missingAssets,
         IReadOnlyList<string> failures,
         double loadSeconds)
     {
         _workspace = workspace;
         _root = root;
         _projects = projects;
+        _loadedProjects = loadedProjects;
+        ProjectsMissingAssets = missingAssets;
         Solution = solution;
         WorkspaceFailures = failures;
         LoadSeconds = loadSeconds;
@@ -132,8 +137,24 @@ public sealed class CodeGraphSession : IDisposable
     /// </summary>
     public IReadOnlyList<string> WorkspaceFailures { get; }
 
-    /// <summary>The discovered projects this session was asked to load, test and source alike.</summary>
-    public IReadOnlyList<DiscoveredProject> Projects => _projects;
+    /// <summary>
+    /// The warnings this load produced, in the order they happened: the MSBuild diagnostics, the
+    /// projects that failed to load, and each requested framework that no variant of a project targets.
+    /// </summary>
+    /// <remarks>
+    /// It is the same list as <see cref="WorkspaceFailures"/>, under the name a caller that only prints
+    /// what went wrong would look for.
+    /// </remarks>
+    public IReadOnlyList<string> Warnings => WorkspaceFailures;
+
+    /// <summary>The discovered projects that actually loaded, ordinal by repository-relative path.</summary>
+    public IReadOnlyList<DiscoveredProject> Projects => _loadedProjects;
+
+    /// <summary>
+    /// The discovered projects whose <c>obj/project.assets.json</c> was still missing after the restore
+    /// attempt, ordinal by path. Empty when every project has assets.
+    /// </summary>
+    public IReadOnlyList<DiscoveredProject> ProjectsMissingAssets { get; }
 
     /// <summary>Loads the discovered projects, restoring missing assets and choosing one framework each.</summary>
     /// <param name="root">The repository root, absolute.</param>
@@ -196,7 +217,7 @@ public sealed class CodeGraphSession : IDisposable
             }
         }
 
-        RestoreMissingAssets(fullRoot, present, options.Restore);
+        List<DiscoveredProject> missingAssets = RestoreMissingAssets(fullRoot, present, options.Restore);
 
         if (!MSBuildLocator.IsRegistered)
         {
@@ -278,7 +299,31 @@ public sealed class CodeGraphSession : IDisposable
             throw new InvalidOperationException(message.ToString());
         }
 
-        CodeGraphSession session = new(workspace, fullRoot, solution, projects, failures, load.Elapsed.TotalSeconds);
+        // The projects that are actually part of the map, ordinal by path: everything discovery asked
+        // for that survived the load and the one-variant-per-project choice.
+        HashSet<string> loadedRelative = new(StringComparer.OrdinalIgnoreCase);
+        foreach (Project project in solution.Projects)
+        {
+            if (project.FilePath != null)
+            {
+                loadedRelative.Add(SourceScope.Relative(fullRoot, project.FilePath));
+            }
+        }
+
+        List<DiscoveredProject> loadedProjects = scoped
+            .Select(project => project.Discovered)
+            .Where(project => loadedRelative.Contains(project.RelativePath))
+            .ToList();
+
+        CodeGraphSession session = new(
+            workspace,
+            fullRoot,
+            solution,
+            projects,
+            loadedProjects,
+            missingAssets,
+            failures,
+            load.Elapsed.TotalSeconds);
         foreach (Project project in solution.Projects)
         {
             Compilation? compilation = await project.GetCompilationAsync().ConfigureAwait(false);
@@ -436,8 +481,15 @@ public sealed class CodeGraphSession : IDisposable
         return best;
     }
 
-    /// <summary>Restores every selected project that has no assets, once, or refuses when told not to.</summary>
-    private static void RestoreMissingAssets(
+    /// <summary>
+    /// Restores every selected project that has no assets, in one <c>dotnet restore</c>, or refuses when
+    /// told not to restore.
+    /// </summary>
+    /// <param name="root">The repository root; the restore runs there.</param>
+    /// <param name="projects">The projects that exist on disk.</param>
+    /// <param name="restore">Whether restoring is allowed.</param>
+    /// <returns>The projects whose assets file is still missing after the attempt, ordinal by path.</returns>
+    private static List<DiscoveredProject> RestoreMissingAssets(
         string root,
         IReadOnlyList<ScopedProject> projects,
         bool restore)
@@ -457,7 +509,7 @@ public sealed class CodeGraphSession : IDisposable
 
         if (missing.Count == 0)
         {
-            return;
+            return new List<DiscoveredProject>();
         }
 
         string names = string.Join(
@@ -469,19 +521,52 @@ public sealed class CodeGraphSession : IDisposable
             throw new InvalidOperationException(
                 missing.Count + " project(s) have no " + AssetsRelativePath
                 + ", so MSBuild cannot load them:" + Environment.NewLine + names + Environment.NewLine
-                + "run `dotnet restore <project>` for them (or drop --no-restore so codegraph restores "
-                + "them for you), then retry");
+                + "run `dotnet restore <project>` for them, or drop --no-restore so codegraph restores "
+                + "them for you, then retry");
         }
 
-        Console.WriteLine(
+        Console.Error.WriteLine(
             "codegraph: " + missing.Count + " project(s) have no " + AssetsRelativePath
             + "; running `dotnet restore` once for them:");
         foreach (ScopedProject project in missing)
         {
-            Console.WriteLine("  " + project.Discovered.RelativePath);
+            Console.Error.WriteLine("  " + project.Discovered.RelativePath);
         }
 
         RunDotnetRestore(root, missing.Select(project => project.AbsolutePath).ToList());
+
+        // A restore can report success and still leave a project without assets (a target framework it
+        // does not support, a private feed, a project outside the solution). Report that as a warning
+        // rather than pretending the load will work, and let MSBuild fail those projects individually.
+        List<DiscoveredProject> stillMissing = new();
+        foreach (ScopedProject project in missing)
+        {
+            string? directory = Path.GetDirectoryName(project.AbsolutePath);
+            string assets = Path.Combine(
+                directory ?? root,
+                AssetsRelativePath.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(assets))
+            {
+                stillMissing.Add(project.Discovered);
+            }
+        }
+
+        if (stillMissing.Count > 0)
+        {
+            Console.Error.WriteLine(
+                "codegraph: `dotnet restore` left " + stillMissing.Count + " project(s) without "
+                + AssetsRelativePath + ":");
+            foreach (DiscoveredProject project in stillMissing)
+            {
+                Console.Error.WriteLine("  " + project.RelativePath);
+            }
+
+            Console.Error.WriteLine(
+                "codegraph: run `dotnet restore <project>` for them yourself, or drop --no-restore to "
+                + "let codegraph try again on the next run");
+        }
+
+        return stillMissing;
     }
 
     /// <summary>Runs one <c>dotnet restore</c> for the given projects.</summary>
