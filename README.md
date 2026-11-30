@@ -11,6 +11,60 @@ tracks. The same binary works on a flat single-project repository, a `src/` + `t
 a monorepo with several solutions. An optional `codegraph.json` at the repository root overrides
 what discovery works out.
 
+The repository also holds **Docs Studio**, a Windows app that turns a scan into a draft development
+document with diagrams, ready to edit and export.
+
+## Docs Studio
+
+```powershell
+dotnet run --project DigitalJeeves.ArchieGraph.DocsStudio -c Release
+```
+
+1. **Open a repository.** It is scanned straight away with the bundled tool, which takes a couple of
+   minutes on a large solution. If it has configuration files in a `codegraph/` folder (see
+   `codegraph.json` below), choose one and press Scan, so a monorepo can be documented one
+   application at a time.
+2. **Write.** Each section arrives with generated content, statements to keep, reword or drop, and
+   questions to answer. "Next to do" jumps to the next section with something outstanding.
+3. **Choose diagrams.** The Flows tab picks which data flows are drawn. The Graph tab shows what
+   surrounds any type and adds class diagrams to the document.
+4. **Export** to a single HTML page, a PDF or Markdown.
+
+The document covers:
+
+| Section | Generated from |
+|---|---|
+| Purpose and scope | Project kinds, routes, background services and what the code reaches |
+| What is in the code | Project files |
+| Requirements (drafts) | Routes, page actions, background services, and tests named as sentences |
+| Assumptions and constraints (drafts) | Target frameworks, packages and outside calls |
+| Architecture | Project and namespace dependencies; large solutions are grouped and then opened up |
+| Ways in | HTTP routes, startup, background tasks, pages, hubs and message handlers |
+| How data flows | For each chosen entry point: a data-flow diagram, sequence diagrams and numbered steps |
+| Data and outside systems | Calls to databases, HTTP services, files, email, caches and queues |
+| Key types | Class diagrams of the most used types and any you add |
+| Testing | Which types with behaviour a test names, and the most used ones none does |
+| Risks and code health | Dependency loops, heavily used types, apparently unused types, compile errors |
+| Glossary (drafts) | Names and XML documentation of the main types |
+
+Everything you write or decide is saved in `docs/docstudio.json` in the scanned repository. Commit it
+and a later scan, or a colleague, picks up where you left off. The scan itself goes to `.codegraph/`,
+which ignores itself.
+
+What the diagrams can't see: a call through an interface is followed only when exactly one non-test
+class implements it; calls made by reflection, events or dependency injection at run time don't
+appear; and a generated statement is an inference from code, not an agreed requirement.
+
+To produce a document without using the window, for example in a build:
+
+```powershell
+DocsStudio.exe --repo <folder> --scan --export docs/design.pdf --log docs-studio.log --exit
+```
+
+Add `--config <repository-relative file>` to scan under a configuration, and repeat `--export` for
+more formats. The exit code is 0 on success. The app needs Windows, the .NET 10 desktop runtime, the
+.NET 10 SDK for scanning, and the Microsoft Edge WebView2 runtime (part of Windows 11).
+
 ## How projects are discovered
 
 1. **Find.** Every tracked `*.csproj` is a candidate. `git ls-files` is used, so `.gitignore` is
@@ -33,8 +87,8 @@ A multi-target project is loaded once, under one target framework: the one named
 `tfm` in the configuration), and otherwise the highest framework that project targets. Two projects
 with the same file name in different directories stay separate.
 
-A project that fails to load is reported as a warning and the rest still emit; the run only fails
-when no project loads at all.
+A project that fails to load is reported as a warning and the others still load. `emit` then refuses
+to write a map if what loaded doesn't compile.
 
 ## Requirements
 
@@ -51,6 +105,9 @@ when no project loads at all.
   `dotnet restore` for them one project at a time, then loads them. If any of those restores fails,
   the run stops and lists every project that failed. Pass `--no-restore` to turn restoring off and
   get an error naming the same projects and both remedies instead.
+- A WPF project whose XAML names a type from another project in the repository (for example in
+  `x:Static`) loads only once that project has been built in the Release configuration. Until then
+  its `InitializeComponent` and named elements are reported as missing.
 
 ## Build
 
@@ -81,11 +138,16 @@ loaded in the test host.
   dotnet test DigitalJeeves.ArchieGraph.slnx --filter "Category!=RequiresGit"
   ```
 
-Project loading and extraction (`CodeGraphSession`, `RoslynGraph`) and the command-line host
-(`Program`) are not unit tested, because they need a real repository and MSBuild. The separate
-`DigitalJeeves.ArchieGraph.IntegrationTests` project covers the main paths: it builds the tool, runs
-it as its own process against small unrestored repositories, and checks the map's edges and the
-callers it finds. It takes around half a minute; skip it with `--filter "Category!=Integration"`.
+`DigitalJeeves.ArchieGraph.Docs.Tests` covers the documentation library behind Docs Studio:
+diagrams and their escaping, drafting, saved choices, exports and the process runner. The WPF window
+has no automated tests; run `DocsStudio.exe` with `--export` to check it end to end.
+
+Project loading and extraction (`CodeGraphSession`, `RoslynGraph`, `FactsExtractor`) and the
+command-line host (`Program`) are not unit tested, because they need a real repository and MSBuild.
+The separate `DigitalJeeves.ArchieGraph.IntegrationTests` project covers the main paths: it builds
+the tool, runs it as its own process against small unrestored repositories, and checks the map's
+edges, the callers it finds and the facts it records. It takes around half a minute; skip it with
+`--filter "Category!=Integration"`.
 
 ## Install as a tool
 
@@ -97,7 +159,7 @@ dotnet pack DigitalJeeves.ArchieGraph.csproj
 ```
 
 ```powershell
-dotnet nuget push bin/Release/DigitalJeeves.ArchieGraph.1.2.0.nupkg --source <feed>
+dotnet nuget push bin/Release/DigitalJeeves.ArchieGraph.1.3.0.nupkg --source <feed>
 ```
 
 At the root of each repository you want to map, create a tool manifest if the root has none, then
@@ -142,6 +204,7 @@ dotnet run --project <path-to>/DigitalJeeves.ArchieGraph.csproj -c Release -- <c
 | `status [--map <path>]` | Compares the map with the working tree and reports how many files it is behind. |
 | `query <name> [--limit N] [--map <path>]` | Reports one type or file from the map: declaration, edges and tests. Doesn't use Roslyn and is fast. |
 | `callers --symbol <name> [--depth N] [--tfm <moniker>] [--no-cache] [--no-restore]` | Live Roslyn query for callers of a type or member, with `file:line`. Depth 1 is direct callers only (maximum 8). |
+| `facts [--out <path>] [--map-out <path>] [--tfm <moniker>] [--no-restore]` | Writes what Docs Studio needs beyond the map (summaries, entry points, the calls each method makes and what they reach) to `.codegraph/facts.json`. `--map-out`, which must be under `.codegraph/`, writes a map from the same load. Compile errors and untracked files are recorded rather than refused. |
 | `--list-projects [--config <path>]` | Prints what discovery found, without loading anything. |
 
 Common options:
@@ -174,7 +237,10 @@ codegraph: scope
 codegraph: root solutions
   DigitalJeeves.ArchieGraph.slnx
 
-codegraph: 3 project(s) to load
+codegraph: 6 project(s) to load
+  test   DigitalJeeves.ArchieGraph.Docs.Tests/DigitalJeeves.ArchieGraph.Docs.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
+  source DigitalJeeves.ArchieGraph.Docs/DigitalJeeves.ArchieGraph.Docs.csproj  (no test evidence)
+  source DigitalJeeves.ArchieGraph.DocsStudio/DigitalJeeves.ArchieGraph.DocsStudio.csproj  (no test evidence)
   test   DigitalJeeves.ArchieGraph.IntegrationTests/DigitalJeeves.ArchieGraph.IntegrationTests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
   test   DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
   source DigitalJeeves.ArchieGraph.csproj  (no test evidence)
@@ -304,3 +370,6 @@ it cannot make an untrusted `.csproj` safe.
 ## License
 
 Apache License 2.0. See the header in each source file.
+
+Docs Studio and its exports include [Mermaid](https://github.com/mermaid-js/mermaid), which is under
+the MIT licence; see `DigitalJeeves.ArchieGraph.Docs/ThirdParty/mermaid/NOTICE.md`.

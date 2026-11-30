@@ -1,7 +1,6 @@
 <Window x:Class="DigitalJeeves.ArchieGraph.DocsStudio.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:docs="clr-namespace:DigitalJeeves.ArchieGraph.Docs;assembly=DigitalJeeves.ArchieGraph.Docs"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="Docs Studio" Width="1500" Height="900" MinWidth="1000" MinHeight="600">
     <DockPanel>
@@ -102,10 +101,12 @@
                                                     <Style TargetType="Border">
                                                         <Setter Property="BorderBrush" Value="#D8B25A" />
                                                         <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding Status}" Value="{x:Static docs:DraftStatus.Confirmed}">
+                                                            <!-- Matched on the words, not the enum: XAML that names a type
+                                                                 from another project can't be loaded until that project is built. -->
+                                                            <DataTrigger Binding="{Binding State}" Value="Kept">
                                                                 <Setter Property="BorderBrush" Value="#3A7D44" />
                                                             </DataTrigger>
-                                                            <DataTrigger Binding="{Binding Status}" Value="{x:Static docs:DraftStatus.Rejected}">
+                                                            <DataTrigger Binding="{Binding State}" Value="Dropped">
                                                                 <Setter Property="BorderBrush" Value="#B0B4BC" />
                                                                 <Setter Property="Opacity" Value="0.55" />
                                                             </DataTrigger>

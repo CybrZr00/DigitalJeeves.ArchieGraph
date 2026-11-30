@@ -398,9 +398,14 @@ public sealed class MainViewModel : Observable
         {
             await LoadAsync();
         }
-        else if (scanIfNeeded)
+        else if (scanIfNeeded && (Configs.Count == 1 || SelectedConfig != AutomaticConfig))
         {
             await ScanAsync();
+        }
+        else if (scanIfNeeded)
+        {
+            // A repository with several configurations is usually too big to scan whole by accident.
+            Status = "This repository has scan configurations. Choose one above, or leave it automatic, then press Scan.";
         }
         else
         {

@@ -29,7 +29,9 @@
       <None Include="@(_CodegraphTool)" Link="tool\%(RecursiveDir)%(Filename)%(Extension)"
             CopyToOutputDirectory="PreserveNewest" Visible="false" />
     </ItemGroup>
-    <Error Condition="'@(_CodegraphTool)' == ''" Text="The codegraph tool was not found under ../bin/$(Configuration)/net10.0." />
+    <!-- Not during design-time builds: IDEs and codegraph itself load this project before anything is built. -->
+    <Error Condition="'@(_CodegraphTool)' == '' And '$(DesignTimeBuild)' != 'true'"
+           Text="The codegraph tool was not found under ../bin/$(Configuration)/net10.0." />
   </Target>
 
 </Project>
