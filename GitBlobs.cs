@@ -13,9 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-using System.Diagnostics;
-using System.Text;
-
 namespace DigitalJeeves.ArchieGraph;
 
 /// <summary>
@@ -23,9 +20,23 @@ namespace DigitalJeeves.ArchieGraph;
 /// working tree. Every path here is repository-relative and slash-separated.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Blob OIDs, never content hashes. <c>git hash-object --path</c> applies the same clean filters
 /// and <c>.gitattributes</c> normalisation that <c>git add</c> does, so a raw sha256 of the bytes
 /// would mark every file changed as soon as <c>core.autocrlf</c> differs from the checkout.
+/// </para>
+/// <para>
+/// Every tree read takes the <see cref="SourceScope"/> and asks it twice: once as a git pathspec
+/// prefilter (<see cref="SourceScope.Pathspecs"/>) so git does not have to report the whole tree,
+/// and once as the code filter (<see cref="SourceScope.IsSource"/>) on each returned path, because
+/// git's pathspec matching knows nothing about <c>exclude</c> globs and matches some names by
+/// prefix. Out-of-scope paths therefore never escape this class.
+/// </para>
+/// <para>
+/// git is launched through <see cref="GitProcess"/> and nowhere else, so the process convention
+/// (no shell, verbatim arguments, UTF-8, <c>GIT_OPTIONAL_LOCKS=0</c>) has one home shared with
+/// project discovery.
+/// </para>
 /// </remarks>
 public static class GitBlobs
 {
@@ -48,7 +59,7 @@ public static class GitBlobs
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(startDirectory);
 
-        GitResult result = Run(startDirectory, "rev-parse", "--show-toplevel");
+        GitProcessResult result = GitProcess.Run(startDirectory, "rev-parse", "--show-toplevel");
         if (result.ExitCode != 0)
         {
             throw new GitException(
@@ -60,18 +71,22 @@ public static class GitBlobs
 
     /// <summary>Returns every tracked source file in <c>HEAD</c>, with its blob OID.</summary>
     /// <param name="root">The repository root.</param>
-    /// <returns>Repository-relative path to 40-hex OID.</returns>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
+    /// <returns>Repository-relative path to 40-hex OID, for every in-scope blob at <c>HEAD</c>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">The repository has no <c>HEAD</c> tree.</exception>
-    public static IReadOnlyDictionary<string, string> TreeAtHead(string root)
+    public static IReadOnlyDictionary<string, string> TreeAtHead(string root, SourceScope scope)
     {
-        GitResult result = Run(root, "ls-tree", "-r", "-z", "HEAD", "--", "src", "tests");
+        ArgumentNullException.ThrowIfNull(scope);
+
+        GitProcessResult result = Run(root, scope, "ls-tree", "-r", "-z", "HEAD");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-tree HEAD failed: " + result.Error.Trim());
         }
 
         Dictionary<string, string> tree = new(StringComparer.Ordinal);
-        foreach (string record in SplitNul(result.Output))
+        foreach (string record in GitProcess.SplitNul(result.Output))
         {
             // <mode> SP <type> SP <oid> TAB <path>
             int tab = record.IndexOf('\t');
@@ -82,7 +97,7 @@ public static class GitBlobs
 
             string[] header = record[..tab].Split(' ');
             string path = record[(tab + 1)..];
-            if (header.Length == 3 && header[1] == "blob" && ImplMap.IsSourcePath(path))
+            if (header.Length == 3 && header[1] == "blob" && scope.IsSource(path))
             {
                 tree[path] = header[2];
             }
@@ -91,8 +106,9 @@ public static class GitBlobs
         return tree;
     }
 
-    /// <summary>Returns source files under <c>src/</c> or <c>tests/</c> that git does not track.</summary>
+    /// <summary>Returns the in-scope source files everywhere in the repository that git does not track.</summary>
     /// <param name="root">The repository root.</param>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
     /// <returns>Repository-relative paths, ordinal.</returns>
     /// <remarks>
     /// The map is built from the index, so an untracked new file is invisible to <c>emit</c> and
@@ -100,19 +116,22 @@ public static class GitBlobs
     /// failure only appears in the pre-commit hook, after a gate run. This is the check that
     /// turns that into a message at the moment the map is written.
     /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">git failed.</exception>
-    public static IReadOnlyList<string> UntrackedSources(string root)
+    public static IReadOnlyList<string> UntrackedSources(string root, SourceScope scope)
     {
-        GitResult result = Run(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "src", "tests");
+        ArgumentNullException.ThrowIfNull(scope);
+
+        GitProcessResult result = Run(root, scope, "ls-files", "--others", "--exclude-standard", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-files --others failed: " + result.Error.Trim());
         }
 
         List<string> untracked = new();
-        foreach (string record in SplitNul(result.Output))
+        foreach (string record in GitProcess.SplitNul(result.Output))
         {
-            if (ImplMap.IsSourcePath(record))
+            if (scope.IsSource(record))
             {
                 untracked.Add(record);
             }
@@ -122,20 +141,25 @@ public static class GitBlobs
         return untracked;
     }
 
-    /// <summary>Returns every source file staged in the index, with its staged blob OID.</summary>
+    /// <summary>Returns every in-scope source file staged in the index, with its staged blob OID.</summary>
     /// <param name="root">The repository root.</param>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
     /// <returns>Repository-relative path to 40-hex OID.</returns>
+    /// <remarks>Only stage 0 entries are read: an unmerged path has no single answer.</remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">git failed.</exception>
-    public static IReadOnlyDictionary<string, string> Index(string root)
+    public static IReadOnlyDictionary<string, string> Index(string root, SourceScope scope)
     {
-        GitResult result = Run(root, "ls-files", "-s", "-z", "--", "src", "tests");
+        ArgumentNullException.ThrowIfNull(scope);
+
+        GitProcessResult result = Run(root, scope, "ls-files", "-s", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git ls-files failed: " + result.Error.Trim());
         }
 
         Dictionary<string, string> index = new(StringComparer.Ordinal);
-        foreach (string record in SplitNul(result.Output))
+        foreach (string record in GitProcess.SplitNul(result.Output))
         {
             // <mode> SP <oid> SP <stage> TAB <path>
             int tab = record.IndexOf('\t');
@@ -146,7 +170,7 @@ public static class GitBlobs
 
             string[] header = record[..tab].Split(' ');
             string path = record[(tab + 1)..];
-            if (header.Length >= 3 && header[2] == "0" && ImplMap.IsSourcePath(path))
+            if (header.Length >= 3 && header[2] == "0" && scope.IsSource(path))
             {
                 index[path] = header[1];
             }
@@ -155,27 +179,33 @@ public static class GitBlobs
         return index;
     }
 
-    /// <summary>Returns every tracked source path in the index, ordinal.</summary>
+    /// <summary>Returns every tracked in-scope path in the index, ordinal.</summary>
     /// <param name="root">The repository root.</param>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
     /// <returns>Repository-relative, slash-separated paths.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">git failed.</exception>
-    public static IReadOnlyList<string> TrackedPaths(string root)
+    public static IReadOnlyList<string> TrackedPaths(string root, SourceScope scope)
     {
-        return Index(root).Keys.OrderBy(path => path, StringComparer.Ordinal).ToList();
+        return Index(root, scope).Keys.OrderBy(path => path, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>
-    /// Returns every source file tracked in the index that is present on disk, with the OID git
-    /// would record for its current contents. Files deleted from disk are omitted, so they read
+    /// Returns every in-scope source file tracked in the index that is present on disk, with the OID
+    /// git would record for its current contents. Files deleted from disk are omitted, so they read
     /// as removed; untracked files are omitted, because the map is a commit-scoped artifact.
     /// </summary>
     /// <param name="root">The repository root.</param>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
     /// <returns>Repository-relative path to 40-hex OID.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">git failed.</exception>
-    public static IReadOnlyDictionary<string, string> WorkingTree(string root)
+    public static IReadOnlyDictionary<string, string> WorkingTree(string root, SourceScope scope)
     {
-        IReadOnlyDictionary<string, string> index = Index(root);
-        HashSet<string> modified = ModifiedPaths(root);
+        ArgumentNullException.ThrowIfNull(scope);
+
+        IReadOnlyDictionary<string, string> index = Index(root, scope);
+        HashSet<string> modified = ModifiedPaths(root, scope);
 
         Dictionary<string, string> tree = new(StringComparer.Ordinal);
         foreach ((string path, string oid) in index)
@@ -195,22 +225,29 @@ public static class GitBlobs
         return tree;
     }
 
-    /// <summary>Returns the tracked source paths whose working copy differs from the index.</summary>
+    /// <summary>Returns the tracked in-scope paths whose working copy differs from the index.</summary>
     /// <param name="root">The repository root.</param>
-    /// <returns>The paths, slash-separated.</returns>
+    /// <param name="scope">The scope that says which paths are in the map.</param>
+    /// <returns>The paths, slash-separated. No out-of-scope path is ever returned.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="GitException">git failed.</exception>
-    public static HashSet<string> ModifiedPaths(string root)
+    public static HashSet<string> ModifiedPaths(string root, SourceScope scope)
     {
-        GitResult result = Run(root, "diff-files", "--name-only", "-z", "--", "src", "tests");
+        ArgumentNullException.ThrowIfNull(scope);
+
+        GitProcessResult result = Run(root, scope, "diff-files", "--name-only", "-z");
         if (result.ExitCode != 0)
         {
             throw new GitException("git diff-files failed: " + result.Error.Trim());
         }
 
         HashSet<string> modified = new(StringComparer.Ordinal);
-        foreach (string record in SplitNul(result.Output))
+        foreach (string record in GitProcess.SplitNul(result.Output))
         {
-            modified.Add(record);
+            if (scope.IsSource(record))
+            {
+                modified.Add(record);
+            }
         }
 
         return modified;
@@ -226,7 +263,7 @@ public static class GitBlobs
         ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
 
         // --path makes the clean filters use the file's attributes, exactly as `git add` would.
-        GitResult result = Run(root, "hash-object", "--path=" + relativePath, "--", relativePath);
+        GitProcessResult result = GitProcess.Run(root, "hash-object", "--path=" + relativePath, "--", relativePath);
         if (result.ExitCode != 0)
         {
             throw new GitException(
@@ -262,15 +299,26 @@ public static class GitBlobs
         return Read(root, ":" + relativePath);
     }
 
+    /// <summary>
+    /// Runs one git command filtered by the scope: the pathspec prefilter after <c>--</c>, so git
+    /// reports only the file kinds the map can hold, at any depth.
+    /// </summary>
+    private static GitProcessResult Run(string root, SourceScope scope, params string[] arguments)
+    {
+        List<string> all = new(arguments) { "--" };
+        all.AddRange(scope.Pathspecs);
+        return GitProcess.Run(root, all.ToArray());
+    }
+
     private static string? Read(string root, string spec)
     {
-        GitResult exists = Run(root, "cat-file", "-e", spec);
+        GitProcessResult exists = GitProcess.Run(root, "cat-file", "-e", spec);
         if (exists.ExitCode != 0)
         {
             return null;
         }
 
-        GitResult result = Run(root, "show", spec);
+        GitProcessResult result = GitProcess.Run(root, "show", spec);
         if (result.ExitCode != 0)
         {
             throw new GitException("git show " + spec + " failed: " + result.Error.Trim());
@@ -279,60 +327,27 @@ public static class GitBlobs
         return result.Output;
     }
 
-    private static IEnumerable<string> SplitNul(string output)
-    {
-        foreach (string record in output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (record.Length > 0)
-            {
-                yield return record;
-            }
-        }
-    }
+    // TRANSITIONAL: Program.cs and RoslynGraph.cs still call the scope-free forms while their owners
+    // move to the scoped API above. Each one loads the repository's own configuration, which is what
+    // those callers want; they are deleted as soon as the last scope-free call site is gone.
+    private static SourceScope DefaultScope(string root) => SourceScope.Load(root);
 
-    private static GitResult Run(string workingDirectory, params string[] arguments)
-    {
-        ProcessStartInfo startInfo = new("git")
-        {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
+    /// <inheritdoc cref="TreeAtHead(string, SourceScope)"/>
+    public static IReadOnlyDictionary<string, string> TreeAtHead(string root) => TreeAtHead(root, DefaultScope(root));
 
-        foreach (string argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
+    /// <inheritdoc cref="UntrackedSources(string, SourceScope)"/>
+    public static IReadOnlyList<string> UntrackedSources(string root) => UntrackedSources(root, DefaultScope(root));
 
-        // Read-only commands: never take index.lock or refresh the index as a side effect.
-        startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+    /// <inheritdoc cref="Index(string, SourceScope)"/>
+    public static IReadOnlyDictionary<string, string> Index(string root) => Index(root, DefaultScope(root));
 
-        Process? process;
-        try
-        {
-            process = Process.Start(startInfo);
-        }
-        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception)
-        {
-            throw new GitException("git could not be started: " + exception.Message);
-        }
+    /// <inheritdoc cref="TrackedPaths(string, SourceScope)"/>
+    public static IReadOnlyList<string> TrackedPaths(string root) => TrackedPaths(root, DefaultScope(root));
 
-        if (process == null)
-        {
-            throw new GitException("git could not be started");
-        }
+    /// <inheritdoc cref="WorkingTree(string, SourceScope)"/>
+    public static IReadOnlyDictionary<string, string> WorkingTree(string root) => WorkingTree(root, DefaultScope(root));
 
-        using (process)
-        {
-            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync();
-            Task<string> standardError = process.StandardError.ReadToEndAsync();
-            process.WaitForExit();
-            return new GitResult(process.ExitCode, standardOutput.GetAwaiter().GetResult(), standardError.GetAwaiter().GetResult());
-        }
-    }
-
-    private sealed record GitResult(int ExitCode, string Output, string Error);
+    /// <inheritdoc cref="ModifiedPaths(string, SourceScope)"/>
+    public static HashSet<string> ModifiedPaths(string root) => ModifiedPaths(root, DefaultScope(root));
 }
+
