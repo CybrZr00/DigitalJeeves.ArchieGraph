@@ -37,10 +37,15 @@ public sealed record HtmlOptions
 public static class HtmlExporter
 {
     /// <summary>The bundled Mermaid library's source.</summary>
-    public static string MermaidScript()
+    public static string MermaidScript() => Bundled("mermaid.min.js");
+
+    /// <summary>The licence that has to accompany every copy of the bundled library.</summary>
+    public static string MermaidLicence() => Bundled("mermaid.LICENSE");
+
+    private static string Bundled(string name)
     {
-        using Stream stream = typeof(HtmlExporter).Assembly.GetManifestResourceStream("mermaid.min.js")
-            ?? throw new InvalidOperationException("the bundled mermaid.min.js is missing from this build");
+        using Stream stream = typeof(HtmlExporter).Assembly.GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException("the bundled " + name + " is missing from this build");
         using StreamReader reader = new(stream, Encoding.UTF8);
         return reader.ReadToEnd();
     }
@@ -301,7 +306,10 @@ public static class HtmlExporter
 
         if (options.MermaidUrl == null)
         {
-            page.Append("<script>\n").Append(MermaidScript()).Append("\n</script>\n");
+            // The page is now a copy of the library, so its licence goes in with it.
+            page.Append("<script>\n/*!\nMermaid\n\n")
+                .Append(MermaidLicence().ReplaceLineEndings("\n").Replace("*/", "* /", StringComparison.Ordinal).TrimEnd())
+                .Append("\n*/\n").Append(MermaidScript()).Append("\n</script>\n");
         }
         else
         {

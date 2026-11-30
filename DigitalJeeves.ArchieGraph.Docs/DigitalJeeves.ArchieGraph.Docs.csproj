@@ -23,8 +23,15 @@
     <Compile Include="../TargetFrameworkName.cs" Link="Linked/TargetFrameworkName.cs" />
   </ItemGroup>
 
+  <!--
+    Mermaid's licence goes wherever a copy of its script does: inside this assembly for exported pages
+    that embed the script, and as a file beside every application that references this library.
+  -->
   <ItemGroup>
     <EmbeddedResource Include="ThirdParty/mermaid/mermaid.min.js" LogicalName="mermaid.min.js" />
+    <EmbeddedResource Include="ThirdParty/mermaid/LICENSE" LogicalName="mermaid.LICENSE" />
+    <None Remove="ThirdParty/mermaid/LICENSE" />
+    <None Include="ThirdParty/mermaid/LICENSE" Link="licences/mermaid-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

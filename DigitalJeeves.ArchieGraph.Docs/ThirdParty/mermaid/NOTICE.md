@@ -11,5 +11,8 @@ Docs Studio and in exported documents.
 
 Notices for the libraries Mermaid bundles are in comments inside the script.
 
+The build copies the licence to `licences/mermaid-LICENSE.txt` beside Docs Studio, and an exported
+page that embeds the script carries the licence in a comment above it.
+
 To upgrade, replace both files, update the version and hashes above, and run the tests. The exported
 documents can embed the script, so check one in a browser after upgrading.

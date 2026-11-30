@@ -372,4 +372,5 @@ it cannot make an untrusted `.csproj` safe.
 Apache License 2.0. See the header in each source file.
 
 Docs Studio and its exports include [Mermaid](https://github.com/mermaid-js/mermaid), which is under
-the MIT licence; see `DigitalJeeves.ArchieGraph.Docs/ThirdParty/mermaid/NOTICE.md`.
+the MIT licence; see `DigitalJeeves.ArchieGraph.Docs/ThirdParty/mermaid/NOTICE.md`. The licence is
+copied to `licences/` beside the app, and goes into any exported page that embeds the script.

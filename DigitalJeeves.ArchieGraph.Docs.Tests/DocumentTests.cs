@@ -167,6 +167,20 @@ public sealed class DocumentTests
     }
 
     [Fact]
+    public void Licence_TravelsWithEveryCopyOfTheLibrary()
+    {
+        string licence = HtmlExporter.MermaidLicence().ReplaceLineEndings("\n").Trim();
+        Assert.Contains("Permission is hereby granted", licence);
+
+        // A page that carries the library carries its licence.
+        Assert.Contains(licence, HtmlExporter.Render(Compose()));
+
+        // So does an application built on this library: the file is copied beside it.
+        string beside = Path.Combine(AppContext.BaseDirectory, "licences", "mermaid-LICENSE.txt");
+        Assert.Equal(licence, File.ReadAllText(beside).ReplaceLineEndings("\n").Trim());
+    }
+
+    [Fact]
     public void Html_WithEveryDiagramDrawn_CarriesNoLibrary()
     {
         DocumentDraft document = Compose();
