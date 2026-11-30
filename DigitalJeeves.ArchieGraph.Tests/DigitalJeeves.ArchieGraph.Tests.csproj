@@ -27,6 +27,10 @@
     <Compile Include="../ManifestCheck.cs" Link="Linked/ManifestCheck.cs" />
     <Compile Include="../MapQuery.cs" Link="Linked/MapQuery.cs" />
     <Compile Include="../GitBlobs.cs" Link="Linked/GitBlobs.cs" />
+    <Compile Include="../GitProcess.cs" Link="Linked/GitProcess.cs" />
+    <Compile Include="../SourceScope.cs" Link="Linked/SourceScope.cs" />
+    <Compile Include="../ProjectDiscovery.cs" Link="Linked/ProjectDiscovery.cs" />
+    <Compile Include="../TargetFrameworkName.cs" Link="Linked/TargetFrameworkName.cs" />
   </ItemGroup>
 
 </Project>

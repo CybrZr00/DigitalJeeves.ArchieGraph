@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>DocsStudio</AssemblyName>
+    <RootNamespace>DigitalJeeves.ArchieGraph.DocsStudio</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../DigitalJeeves.ArchieGraph.Docs/DigitalJeeves.ArchieGraph.Docs.csproj" />
+    <!-- Built but not referenced: the Studio starts the tool as a process, so Roslyn stays out of it. -->
+    <ProjectReference Include="../DigitalJeeves.ArchieGraph.csproj" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+
+  <!-- Ships the tool in a tool/ folder beside the application, for both build and publish. -->
+  <Target Name="BundleCodegraphTool" AfterTargets="ResolveProjectReferences" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_CodegraphTool Include="../bin/$(Configuration)/net10.0/**/*"
+                      Exclude="../bin/$(Configuration)/net10.0/publish/**" />
+      <None Include="@(_CodegraphTool)" Link="tool\%(RecursiveDir)%(Filename)%(Extension)"
+            CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    </ItemGroup>
+    <!-- Not during design-time builds: IDEs and codegraph itself load this project before anything is built. -->
+    <Error Condition="'@(_CodegraphTool)' == '' And '$(DesignTimeBuild)' != 'true'"
+           Text="The codegraph tool was not found under ../bin/$(Configuration)/net10.0." />
+  </Target>
+
+</Project>

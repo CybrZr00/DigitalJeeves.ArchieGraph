@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Third-party files are kept byte for byte, so their published hashes still match.
+DigitalJeeves.ArchieGraph.Docs/ThirdParty/**/*.js -text
+DigitalJeeves.ArchieGraph.Docs/ThirdParty/**/LICENSE -text

@@ -22,8 +22,8 @@ using System.Text.Json.Serialization;
 namespace DigitalJeeves.ArchieGraph;
 
 /// <summary>
-/// The committed artifact: a type-level structural map of the tracked <c>src/**/*.cs</c> and
-/// <c>tests/**/*.cs</c> files, in canonical JSON form.
+/// The committed artifact: a type-level structural map of the tracked C# files and project files,
+/// in canonical JSON form.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -41,10 +41,14 @@ namespace DigitalJeeves.ArchieGraph;
 public static class ImplMap
 {
     /// <summary>The schema version this build writes and understands.</summary>
+    /// <remarks>
+    /// Still 1 after the move to discovery: the document shape did not change, only which paths can
+    /// appear in it, so a map written by <c>codegraph/1.0.0</c> still validates.
+    /// </remarks>
     public const int CurrentSchema = 1;
 
     /// <summary>The value of the document's <c>tool</c> field; bump it with the extraction rules.</summary>
-    public const string ToolId = "codegraph/1.0.0";
+    public const string ToolId = "codegraph/1.2.0";
 
     /// <summary>The node id of a named type, for example <c>T:Jackcess.Impl.TableImpl</c>.</summary>
     /// <param name="displayName">The type's display name, including its namespace.</param>
@@ -62,15 +66,29 @@ public static class ImplMap
     /// <summary>The node kinds the map records.</summary>
     public static readonly IReadOnlyList<string> NodeKinds = new[] { "file", "type" };
 
-    /// <summary>Returns <c>true</c> when <paramref name="path"/> is a source file the map tracks.</summary>
+    /// <summary>Returns <c>true</c> when <paramref name="path"/> is a file kind the map tracks.</summary>
     /// <param name="path">A repository-relative, slash-separated path.</param>
-    /// <returns><c>true</c> for tracked <c>src/**/*.cs</c> and <c>tests/**/*.cs</c> paths.</returns>
+    /// <returns>
+    /// <c>true</c> for a canonical C# file or project/build file at any depth: <c>A.cs</c>,
+    /// <c>docs/A.cs</c>, <c>src/A.csproj</c>, <c>Directory.Build.props</c>.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The old rule here was a <c>src/</c> or <c>tests/</c> prefix test, which pinned the tool to one
+    /// repository layout. The rule now has one home, <see cref="SourceScope"/>, so the document, the
+    /// git reads and the drift check cannot disagree about what a source file is.
+    /// </para>
+    /// <para>
+    /// This deliberately takes no <see cref="SourceScope"/>: a map is well formed regardless of the
+    /// current <c>codegraph.json</c>, and <c>exclude</c> globs stay a check-time concern. A map that
+    /// listed a now-excluded file would otherwise stop parsing, instead of reporting drift.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="path"/> is null.</exception>
     public static bool IsSourcePath(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
-        return path.EndsWith(".cs", StringComparison.Ordinal)
-            && (path.StartsWith("src/", StringComparison.Ordinal)
-                || path.StartsWith("tests/", StringComparison.Ordinal));
+        return SourceScope.HasCanonicalPathShape(path) && SourceScope.IsTrackableFile(path);
     }
 
     /// <summary>Serializes a document to its canonical text.</summary>
@@ -336,25 +354,21 @@ public static class ImplMap
 
     /// <summary>Returns <c>true</c> when <paramref name="path"/> may appear in the map.</summary>
     /// <param name="path">The candidate path.</param>
-    /// <returns><c>true</c> for a relative, slash-separated, tracked source path.</returns>
+    /// <returns><c>true</c> for a relative, slash-separated, tracked source or project file path.</returns>
+    /// <remarks>
+    /// Every shape rule the old version had is kept: no rooted path, no backslash, no <c>./</c>,
+    /// <c>../</c> or <c>//</c>, because a map entry must not be able to name a file outside the
+    /// repository. What widened is only which file kinds qualify: project and build files are
+    /// tracked now, so <c>src/A/A.csproj</c> is a legal source.
+    /// </remarks>
     public static bool IsCanonicalSourcePath(string path)
     {
-        if (string.IsNullOrEmpty(path) || !IsSourcePath(path))
+        if (string.IsNullOrEmpty(path) || !SourceScope.HasCanonicalPathShape(path))
         {
             return false;
         }
 
-        if (Path.IsPathRooted(path) || path.Contains('\\', StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (path.StartsWith("./", StringComparison.Ordinal) || path.Contains("../", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return !path.Contains("//", StringComparison.Ordinal);
+        return SourceScope.IsTrackableFile(path);
     }
 
     /// <summary>Returns <c>true</c> when <paramref name="oid"/> is a lowercase 40-hex git blob OID.</summary>
@@ -460,7 +474,7 @@ public sealed class ImplMapEdge
 }
 
 /// <summary>
-/// One fixture-style test method and the <c>src/</c> types its body names. These are hints, not
+/// One fixture-style test method and the source types its body names. These are hints, not
 /// coverage: a test that reaches a type only through a fixture or reflection names nothing here.
 /// </summary>
 public sealed class ImplMapTest
@@ -473,12 +487,12 @@ public sealed class ImplMapTest
     [JsonPropertyName("file")]
     public string File { get; set; } = "";
 
-    /// <summary>The <c>src/</c> type node ids the test body names, ordinal.</summary>
+    /// <summary>The source type node ids the test body names, ordinal.</summary>
     [JsonPropertyName("exercises")]
     public List<string> Exercises { get; set; } = new();
 }
 
-/// <summary>The parsed contents of <c>docs/impl-map.json</c>.</summary>
+/// <summary>The parsed contents of the map document.</summary>
 public sealed class ImplMapDocument
 {
     /// <summary>The schema version; see <see cref="ImplMap.CurrentSchema"/>.</summary>
@@ -490,8 +504,8 @@ public sealed class ImplMapDocument
     public string Tool { get; set; } = ImplMap.ToolId;
 
     /// <summary>
-    /// The contract: every tracked <c>src/**/*.cs</c> and <c>tests/**/*.cs</c> file mapped to its
-    /// git blob OID, so a stale map is detectable without reading a single source file.
+    /// The contract: every tracked source and project file mapped to its git blob OID, so a stale
+    /// map is detectable without reading a single source file.
     /// </summary>
     [JsonPropertyName("sources")]
     public SortedDictionary<string, string> Sources { get; set; } = new(StringComparer.Ordinal);

@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="../DigitalJeeves.ArchieGraph.Tests/TestSupport/TempGitRepository.cs" Link="TestSupport/TempGitRepository.cs" />
+    <!-- Roslyn-free, so the facts tests read the tool's output with its own reader. -->
+    <Compile Include="../FactsDocument.cs" Link="Linked/FactsDocument.cs" />
+  </ItemGroup>
+
+  <!--
+    The tool is built but not referenced: the tests start it as its own process, the way a user does,
+    so Roslyn and MSBuild stay out of the test host.
+  -->
+  <ItemGroup>
+    <ProjectReference Include="../DigitalJeeves.ArchieGraph.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>ToolAssembly</_Parameter1>
+      <_Parameter2>$(MSBuildThisFileDirectory)../bin/$(Configuration)/$(TargetFramework)/DigitalJeeves.ArchieGraph.dll</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>

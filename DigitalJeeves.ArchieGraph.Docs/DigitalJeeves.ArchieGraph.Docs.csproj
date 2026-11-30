@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!--
+    Turns a map and a facts file into a draft document. The tool's Roslyn-free sources are compiled
+    in rather than referencing the tool, so neither the Docs Studio nor the tests load Roslyn or
+    MSBuild. Nothing here may depend on Roslyn, WPF or a web view.
+  -->
+  <ItemGroup>
+    <Compile Include="../ImplMap.cs" Link="Linked/ImplMap.cs" />
+    <Compile Include="../FactsDocument.cs" Link="Linked/FactsDocument.cs" />
+    <Compile Include="../ManifestCheck.cs" Link="Linked/ManifestCheck.cs" />
+    <Compile Include="../SourceScope.cs" Link="Linked/SourceScope.cs" />
+    <Compile Include="../ProjectDiscovery.cs" Link="Linked/ProjectDiscovery.cs" />
+    <Compile Include="../GitBlobs.cs" Link="Linked/GitBlobs.cs" />
+    <Compile Include="../GitProcess.cs" Link="Linked/GitProcess.cs" />
+    <Compile Include="../TargetFrameworkName.cs" Link="Linked/TargetFrameworkName.cs" />
+  </ItemGroup>
+
+  <!--
+    Mermaid's licence goes wherever a copy of its script does: inside this assembly for exported pages
+    that embed the script, and as a file beside every application that references this library.
+  -->
+  <ItemGroup>
+    <EmbeddedResource Include="ThirdParty/mermaid/mermaid.min.js" LogicalName="mermaid.min.js" />
+    <EmbeddedResource Include="ThirdParty/mermaid/LICENSE" LogicalName="mermaid.LICENSE" />
+    <None Remove="ThirdParty/mermaid/LICENSE" />
+    <None Include="ThirdParty/mermaid/LICENSE" Link="licences/mermaid-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
