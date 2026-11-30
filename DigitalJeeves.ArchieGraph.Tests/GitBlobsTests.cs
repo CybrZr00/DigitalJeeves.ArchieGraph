@@ -289,6 +289,65 @@ public sealed class GitBlobsTests : IDisposable
         Assert.Empty(GitBlobs.ModifiedPaths(_repo.Root, Scope()));
     }
 
+    /// <summary>
+    /// A build file in a subdirectory, the shape a wildcard-free pathspec cannot reach: git matches
+    /// such a pathspec literally, at the repository root only.
+    /// </summary>
+    private const string NestedBuildProps = "src/Lib/Directory.Build.props";
+
+    /// <summary>A second nested build file, one directory above the first.</summary>
+    private const string NestedPackages = "src/Directory.Packages.props";
+
+    /// <summary>Commits both nested build files next to a C# source.</summary>
+    private void CommitNestedBuildFiles()
+    {
+        _repo.Write(NestedBuildProps, "<Project>\n  <PropertyGroup />\n</Project>\n");
+        _repo.Write(NestedPackages, "<Project>\n  <ItemGroup />\n</Project>\n");
+        _repo.Add(NestedBuildProps);
+        _repo.Add(NestedPackages);
+        _repo.Commit("nested build files");
+    }
+
+    [Fact]
+    public void NestedBuildFiles_AreInTheHeadAndIndexReadsAlike()
+    {
+        CommitBaseline();
+        CommitNestedBuildFiles();
+        string[] nested = { NestedPackages, NestedBuildProps };
+
+        // The prefilted reads (the index) used to miss these while the unfiltered HEAD read returned
+        // them, so `check --staged` and `check --head` disagreed about one commit: a nested build file
+        // could never be in the map. Both reads must see the same set with the same OIDs.
+        IReadOnlyDictionary<string, string> index = GitBlobs.Index(_repo.Root, Scope());
+        IReadOnlyDictionary<string, string> head = GitBlobs.TreeAtHead(_repo.Root, Scope());
+        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(_repo.Root, Scope());
+        foreach (string path in nested)
+        {
+            Assert.Equal(RevParse(":" + path), index[path]);
+            Assert.Equal(RevParse("HEAD:" + path), head[path]);
+            Assert.Equal(RevParse(":" + path), tree[path]);
+            Assert.Contains(path, GitBlobs.TrackedPaths(_repo.Root, Scope()));
+        }
+
+        Assert.Equal(
+            index.Keys.OrderBy(path => path, StringComparer.Ordinal),
+            head.Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Empty(index.Keys.Except(tree.Keys));
+    }
+
+    [Fact]
+    public void NestedBuildProps_EditIsReportedAsDrift()
+    {
+        CommitBaseline();
+        CommitNestedBuildFiles();
+        _repo.Write(NestedBuildProps, "<Project>\n  <PropertyGroup Changed=\"true\" />\n</Project>\n");
+
+        Assert.Contains(NestedBuildProps, GitBlobs.ModifiedPaths(_repo.Root, Scope()));
+        Assert.Equal(
+            _repo.Git("hash-object", "--", NestedBuildProps).Trim(),
+            GitBlobs.WorkingTree(_repo.Root, Scope())[NestedBuildProps]);
+    }
+
     [Fact]
     public void ExcludeGlob_RemovesADirectoryFromEveryRead()
     {
