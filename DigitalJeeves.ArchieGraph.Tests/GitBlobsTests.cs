@@ -299,14 +299,13 @@ public sealed class GitBlobsTests : IDisposable
         Assert.DoesNotContain("docs/Another.cs", GitBlobs.UntrackedSources(_repo.Root, scope));
 
         // Nothing else was removed: the exclusion is one directory, not the whole set.
-        Assert.Equal(
-            new[] { BuildProps, Alpha, Beta, Project, AlphaTests },
-            GitBlobs.TrackedPaths(_repo.Root, scope));
-        Assert.Equal(new[] { AlphaTests, Beta, Project }.Length, GitBlobs.TrackedPaths(_repo.Root, scope).Count);
+        string[] remaining = { BuildProps, Alpha, Beta, Project, AlphaTests };
+        Assert.Equal(remaining, GitBlobs.TrackedPaths(_repo.Root, scope));
+        Assert.Equal(remaining.Length, GitBlobs.Index(_repo.Root, scope).Count);
     }
 
     [Fact]
-    public void ExcludeGlob_KeepsTheOtherDirectories'UntrackedFiles()
+    public void ExcludeGlob_KeepsOtherDirectoriesUntrackedFiles()
     {
         CommitBaseline();
         _repo.Write("docs/Another.cs", "// excluded\n");
