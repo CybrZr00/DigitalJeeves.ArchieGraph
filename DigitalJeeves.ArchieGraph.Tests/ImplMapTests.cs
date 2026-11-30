@@ -26,25 +26,26 @@ public sealed class ImplMapTests
     }
 
     [Theory]
+    [InlineData("A.cs")]
+    [InlineData("docs/A.cs")]
     [InlineData("src/A.cs")]
-    [InlineData("src/Deep/Nested/Path/File.cs")]
-    [InlineData("tests/B/C.cs")]
-    public void IsSourcePath_AcceptsCsFilesUnderSrcAndTests(string path)
+    [InlineData("tests/A.cs")]
+    [InlineData("Src/A.cs")]
+    [InlineData("srcx/A.cs")]
+    [InlineData("src/A.csproj")]
+    [InlineData("Directory.Build.props")]
+    public void IsSourcePath_AcceptsCsAndProjectFilesAnywhere(string path)
     {
         Assert.True(ImplMap.IsSourcePath(path));
     }
 
     [Theory]
-    [InlineData("docs/A.cs")]
-    [InlineData("A.cs")]
-    [InlineData("Src/A.cs")]
-    [InlineData("srcx/A.cs")]
-    [InlineData("src/A.txt")]
-    [InlineData("src/A.CS")]
-    [InlineData("src/A.csproj")]
-    [InlineData("tests/A.cs.bak")]
+    [InlineData("A.txt")]
+    [InlineData("A.CS")]
+    [InlineData("A.cs.bak")]
+    [InlineData("A")]
     [InlineData("")]
-    public void IsSourcePath_RejectsOtherRootsAndExtensions(string path)
+    public void IsSourcePath_RejectsOtherKinds(string path)
     {
         Assert.False(ImplMap.IsSourcePath(path));
     }
@@ -58,6 +59,9 @@ public sealed class ImplMapTests
     [Theory]
     [InlineData("src/A.cs")]
     [InlineData("tests/Lib.Tests/WidgetTests.cs")]
+    [InlineData("docs/A.cs")]
+    [InlineData("src/A/A.csproj")]
+    [InlineData("Directory.Build.props")]
     public void IsCanonicalSourcePath_AcceptsRelativeSlashPaths(string path)
     {
         Assert.True(ImplMap.IsCanonicalSourcePath(path));
@@ -72,7 +76,7 @@ public sealed class ImplMapTests
     [InlineData("src/../A.cs")]
     [InlineData("src/A/../B.cs")]
     [InlineData("src//A.cs")]
-    [InlineData("docs/A.cs")]
+    [InlineData("A.txt")]
     [InlineData("")]
     public void IsCanonicalSourcePath_RejectsNonCanonicalPaths(string path)
     {
@@ -124,7 +128,7 @@ public sealed class ImplMapTests
 
         Assert.DoesNotContain('\r', text);
         Assert.EndsWith("}\n", text, StringComparison.Ordinal);
-        Assert.StartsWith("{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.0.0\",\n", text, StringComparison.Ordinal);
+        Assert.StartsWith("{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.1.0\",\n", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -182,7 +186,7 @@ public sealed class ImplMapTests
         string text = ImplMap.Serialize(new ImplMapDocument());
 
         Assert.Equal(
-            "{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.0.0\",\n  \"sources\": {\n  },\n"
+            "{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.1.0\",\n  \"sources\": {\n  },\n"
             + "  \"nodes\": [\n  ],\n  \"edges\": [\n  ],\n  \"tests\": [\n  ]\n}\n",
             text);
     }
@@ -196,6 +200,37 @@ public sealed class ImplMapTests
         string second = ImplMap.Serialize(parsed);
 
         Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public void ProjectFileSource_IsWellFormedAndRoundTrips()
+    {
+        // A project file is a tracked source now: editing it changes what the map should contain,
+        // so it is drift rather than something the document may not name.
+        const string project = "src/A/A.csproj";
+        ImplMapDocument document = new MapBuilder()
+            .Source(project)
+            .Type("A.Alpha", "src/A/Alpha.cs", line: 3)
+            .Build();
+
+        Assert.Empty(ImplMap.Validate(document));
+
+        string first = ImplMap.Serialize(document);
+        Assert.Contains("\"src/A/A.csproj\"", first, StringComparison.Ordinal);
+        Assert.Equal(first, ImplMap.Serialize(ImplMap.Deserialize(first)));
+    }
+
+    [Fact]
+    public void Deserialize_AcceptsAMapWrittenByToolOnePointOh()
+    {
+        // Schema stays 1 because the document shape did not change, so an old map still loads.
+        string text = ImplMap.Serialize(ValidDocument())
+            .Replace("\"tool\": \"" + ImplMap.ToolId + "\"", "\"tool\": \"codegraph/1.0.0\"", StringComparison.Ordinal);
+
+        ImplMapDocument parsed = ImplMap.Deserialize(text);
+
+        Assert.Equal("codegraph/1.0.0", parsed.Tool);
+        Assert.Equal(ImplMap.CurrentSchema, parsed.Schema);
     }
 
     [Fact]

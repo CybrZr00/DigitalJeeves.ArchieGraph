@@ -6,12 +6,30 @@ namespace DigitalJeeves.ArchieGraph.Tests;
 /// Runs <see cref="GitBlobs"/> against a real, throwaway repository. Needs <c>git</c> on PATH;
 /// exclude with <c>--filter "Category!=RequiresGit"</c> where it is not installed.
 /// </summary>
+/// <remarks>
+/// Every call passes a scope, because the tree reads are scope-filtered now: the old
+/// <c>-- src tests</c> pathspecs are gone and the scope alone decides what a source is.
+/// </remarks>
 [Trait("Category", "RequiresGit")]
 public sealed class GitBlobsTests : IDisposable
 {
     private const string Alpha = "src/Lib/Alpha.cs";
     private const string Beta = "src/Lib/Beta.cs";
     private const string AlphaTests = "tests/Lib.Tests/AlphaTests.cs";
+    private const string Notes = "docs/Notes.cs";
+    private const string Project = "src/Lib/Lib.csproj";
+    private const string BuildProps = "Directory.Build.props";
+
+    /// <summary>Everything the baseline commits that the map tracks, ordinal by path.</summary>
+    private static readonly string[] BaselineSources =
+    {
+        BuildProps,
+        Notes,
+        Alpha,
+        Beta,
+        Project,
+        AlphaTests,
+    };
 
     private readonly TempGitRepository _repo = new();
 
@@ -21,15 +39,27 @@ public sealed class GitBlobsTests : IDisposable
     }
 
     /// <summary>
-    /// Commits three tracked sources plus files the map must ignore: a .cs outside src/ and tests/,
-    /// a non-.cs file under src/, and a root README.
+    /// The one scope helper this class uses: parsed from a literal, so no configuration file and no
+    /// extra git read is involved in choosing what the assertions expect.
+    /// </summary>
+    private static SourceScope Scope(string json = "{}")
+    {
+        return SourceScope.Parse(json, nameof(GitBlobsTests));
+    }
+
+    /// <summary>
+    /// Commits the baseline: two library sources, a test source, a C# file outside the old
+    /// <c>src/</c>/<c>tests/</c> roots, a project file, a build file, and files the map must ignore
+    /// (a Markdown file under <c>src/</c> and a root README).
     /// </summary>
     private void CommitBaseline()
     {
         _repo.Write(Alpha, "namespace Lib;\n\npublic class Alpha { }\n");
         _repo.Write(Beta, "namespace Lib;\n\npublic class Beta : Alpha { }\n");
         _repo.Write(AlphaTests, "namespace Lib.Tests;\n\npublic class AlphaTests { }\n");
-        _repo.Write("docs/Notes.cs", "// not mapped\n");
+        _repo.Write(Notes, "// declared outside src/ and tests/, and tracked all the same\n");
+        _repo.Write(Project, "<Project Sdk=\"Microsoft.NET.Sdk\">\n</Project>\n");
+        _repo.Write(BuildProps, "<Project>\n</Project>\n");
         _repo.Write("src/Lib/readme.md", "not mapped\n");
         _repo.Write("README.md", "# repo\n");
         _repo.Add();
@@ -76,17 +106,20 @@ public sealed class GitBlobsTests : IDisposable
     }
 
     [Fact]
-    public void Index_ListsOnlyTrackedSourceFiles_WithStagedOids()
+    public void Index_ListsTrackedSourcesAndProjectFiles_WithStagedOids()
     {
         CommitBaseline();
 
-        IReadOnlyDictionary<string, string> index = GitBlobs.Index(_repo.Root);
+        IReadOnlyDictionary<string, string> index = GitBlobs.Index(_repo.Root, Scope());
 
-        Assert.Equal(new[] { Alpha, Beta, AlphaTests }, index.Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(BaselineSources, index.Keys.OrderBy(path => path, StringComparer.Ordinal));
         foreach ((string path, string oid) in index)
         {
             Assert.Equal(RevParse(":" + path), oid);
         }
+
+        Assert.DoesNotContain("README.md", index.Keys);
+        Assert.DoesNotContain("src/Lib/readme.md", index.Keys);
     }
 
     [Fact]
@@ -96,10 +129,23 @@ public sealed class GitBlobsTests : IDisposable
         _repo.Write("src/Lib/Gamma.cs", "class Gamma { }\n");
         _repo.Add("src/Lib/Gamma.cs");
 
-        IReadOnlyDictionary<string, string> index = GitBlobs.Index(_repo.Root);
+        IReadOnlyDictionary<string, string> index = GitBlobs.Index(_repo.Root, Scope());
 
         Assert.Equal(RevParse(":src/Lib/Gamma.cs"), index["src/Lib/Gamma.cs"]);
-        Assert.DoesNotContain("src/Lib/Gamma.cs", GitBlobs.TreeAtHead(_repo.Root).Keys);
+        Assert.DoesNotContain("src/Lib/Gamma.cs", GitBlobs.TreeAtHead(_repo.Root, Scope()).Keys);
+    }
+
+    [Fact]
+    public void Index_NullScope_Throws()
+    {
+        CommitBaseline();
+
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.Index(_repo.Root, null!));
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.TreeAtHead(_repo.Root, null!));
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.TrackedPaths(_repo.Root, null!));
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.UntrackedSources(_repo.Root, null!));
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.WorkingTree(_repo.Root, null!));
+        Assert.Throws<ArgumentNullException>(() => GitBlobs.ModifiedPaths(_repo.Root, null!));
     }
 
     [Fact]
@@ -107,13 +153,15 @@ public sealed class GitBlobsTests : IDisposable
     {
         CommitBaseline();
 
-        IReadOnlyDictionary<string, string> tree = GitBlobs.TreeAtHead(_repo.Root);
+        IReadOnlyDictionary<string, string> tree = GitBlobs.TreeAtHead(_repo.Root, Scope());
 
-        Assert.Equal(new[] { Alpha, Beta, AlphaTests }, tree.Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(BaselineSources, tree.Keys.OrderBy(path => path, StringComparer.Ordinal));
         foreach ((string path, string oid) in tree)
         {
             Assert.Equal(RevParse("HEAD:" + path), oid);
         }
+
+        Assert.DoesNotContain("README.md", tree.Keys);
     }
 
     [Fact]
@@ -122,7 +170,7 @@ public sealed class GitBlobsTests : IDisposable
         _repo.Write(Alpha, "class Alpha { }\n");
         _repo.Add(Alpha);
 
-        Assert.Throws<GitBlobs.GitException>(() => GitBlobs.TreeAtHead(_repo.Root));
+        Assert.Throws<GitBlobs.GitException>(() => GitBlobs.TreeAtHead(_repo.Root, Scope()));
     }
 
     [Fact]
@@ -130,11 +178,11 @@ public sealed class GitBlobsTests : IDisposable
     {
         CommitBaseline();
 
-        Assert.Equal(new[] { Alpha, Beta, AlphaTests }, GitBlobs.TrackedPaths(_repo.Root));
+        Assert.Equal(BaselineSources, GitBlobs.TrackedPaths(_repo.Root, Scope()));
     }
 
     [Fact]
-    public void UntrackedSources_ListsNewSourceFilesInOrdinalOrder()
+    public void UntrackedSources_ListsNewSourceFilesAnywhereInOrdinalOrder()
     {
         CommitBaseline();
         _repo.Write(".gitignore", "src/Lib/Ignored.cs\n");
@@ -143,11 +191,23 @@ public sealed class GitBlobsTests : IDisposable
         _repo.Write("tests/Other/OtherTests.cs", "class OtherTests { }\n");
         _repo.Write("src/Lib/Ignored.cs", "class Ignored { }\n");
         _repo.Write("src/Lib/notes.txt", "not a source\n");
-        _repo.Write("docs/Extra.cs", "// out of scope\n");
+        _repo.Write("docs/Extra.cs", "// no longer out of scope\n");
+        _repo.Write("README-extra.md", "not a source\n");
 
-        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(_repo.Root);
+        IReadOnlyList<string> untracked = GitBlobs.UntrackedSources(_repo.Root, Scope());
 
-        Assert.Equal(new[] { "src/Lib/New/Apple.cs", "src/Lib/Zeta.cs", "tests/Other/OtherTests.cs" }, untracked);
+        Assert.Equal(
+            new[] { "docs/Extra.cs", "src/Lib/New/Apple.cs", "src/Lib/Zeta.cs", "tests/Other/OtherTests.cs" },
+            untracked);
+    }
+
+    [Fact]
+    public void UntrackedSources_ListsAnUntrackedProjectFile()
+    {
+        CommitBaseline();
+        _repo.Write("tools/New/New.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\">\n</Project>\n");
+
+        Assert.Equal(new[] { "tools/New/New.csproj" }, GitBlobs.UntrackedSources(_repo.Root, Scope()));
     }
 
     [Fact]
@@ -155,7 +215,7 @@ public sealed class GitBlobsTests : IDisposable
     {
         CommitBaseline();
 
-        Assert.Empty(GitBlobs.UntrackedSources(_repo.Root));
+        Assert.Empty(GitBlobs.UntrackedSources(_repo.Root, Scope()));
     }
 
     [Fact]
@@ -167,9 +227,11 @@ public sealed class GitBlobsTests : IDisposable
         _repo.Delete(AlphaTests);
         _repo.Write("src/Lib/Untracked.cs", "class Untracked { }\n");
 
-        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(_repo.Root);
+        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(_repo.Root, Scope());
 
-        Assert.Equal(new[] { Alpha, Beta }, tree.Keys.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(
+            new[] { BuildProps, Notes, Alpha, Beta, Project },
+            tree.Keys.OrderBy(path => path, StringComparer.Ordinal));
         Assert.Equal(_repo.Git("hash-object", "--", Alpha).Trim(), tree[Alpha]);
         Assert.NotEqual(RevParse(":" + Alpha), tree[Alpha]);
         Assert.Equal(betaIndexOid, tree[Beta]);
@@ -181,12 +243,36 @@ public sealed class GitBlobsTests : IDisposable
         CommitBaseline();
         _repo.Write(Alpha, "changed\n");
         _repo.Delete(AlphaTests);
-        _repo.Write("README.md", "# changed, but out of scope\n");
+        _repo.Write("README.md", "# changed, but not a source\n");
         _repo.Write("src/Lib/Untracked.cs", "class Untracked { }\n");
 
-        HashSet<string> modified = GitBlobs.ModifiedPaths(_repo.Root);
+        HashSet<string> modified = GitBlobs.ModifiedPaths(_repo.Root, Scope());
 
         Assert.Equal(new[] { Alpha, AlphaTests }, modified.OrderBy(path => path, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ModifiedPaths_IgnoresMarkdownAndTheMapItself()
+    {
+        CommitBaseline();
+        _repo.Write("README.md", "# edited\n");
+        _repo.Write("src/Lib/readme.md", "edited\n");
+        _repo.Write("docs/impl-map.json", "{ \"schema\": 1 }\n");
+
+        Assert.Empty(GitBlobs.ModifiedPaths(_repo.Root, Scope()));
+    }
+
+    [Fact]
+    public void ModifiedPaths_ReportsAnEditedProjectFileAsDrift()
+    {
+        CommitBaseline();
+        _repo.Write(Project, "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup />\n</Project>\n");
+
+        IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(_repo.Root, Scope());
+
+        Assert.Contains(Project, GitBlobs.ModifiedPaths(_repo.Root, Scope()));
+        Assert.Equal(_repo.Git("hash-object", "--", Project).Trim(), tree[Project]);
+        Assert.NotEqual(RevParse(":" + Project), tree[Project]);
     }
 
     [Fact]
@@ -194,7 +280,39 @@ public sealed class GitBlobsTests : IDisposable
     {
         CommitBaseline();
 
-        Assert.Empty(GitBlobs.ModifiedPaths(_repo.Root));
+        Assert.Empty(GitBlobs.ModifiedPaths(_repo.Root, Scope()));
+    }
+
+    [Fact]
+    public void ExcludeGlob_RemovesADirectoryFromEveryRead()
+    {
+        CommitBaseline();
+        _repo.Write("docs/Another.cs", "// untracked, and excluded\n");
+        _repo.Write(Notes, "// edited, and excluded\n");
+        SourceScope scope = Scope("{\"exclude\": [\"docs/**\"]}");
+
+        Assert.DoesNotContain(Notes, GitBlobs.Index(_repo.Root, scope).Keys);
+        Assert.DoesNotContain(Notes, GitBlobs.TreeAtHead(_repo.Root, scope).Keys);
+        Assert.DoesNotContain(Notes, GitBlobs.TrackedPaths(_repo.Root, scope));
+        Assert.DoesNotContain(Notes, GitBlobs.WorkingTree(_repo.Root, scope).Keys);
+        Assert.DoesNotContain(Notes, GitBlobs.ModifiedPaths(_repo.Root, scope));
+        Assert.DoesNotContain("docs/Another.cs", GitBlobs.UntrackedSources(_repo.Root, scope));
+
+        // Nothing else was removed: the exclusion is one directory, not the whole set.
+        string[] remaining = { BuildProps, Alpha, Beta, Project, AlphaTests };
+        Assert.Equal(remaining, GitBlobs.TrackedPaths(_repo.Root, scope));
+        Assert.Equal(remaining.Length, GitBlobs.Index(_repo.Root, scope).Count);
+    }
+
+    [Fact]
+    public void ExcludeGlob_KeepsOtherDirectoriesUntrackedFiles()
+    {
+        CommitBaseline();
+        _repo.Write("docs/Another.cs", "// excluded\n");
+        _repo.Write("tools/Generated.cs", "// kept\n");
+        SourceScope scope = Scope("{\"exclude\": [\"docs/**\"]}");
+
+        Assert.Equal(new[] { "tools/Generated.cs" }, GitBlobs.UntrackedSources(_repo.Root, scope));
     }
 
     [Fact]

@@ -72,13 +72,22 @@ public sealed class ManifestCheckTests
             drift.Select(difference => difference.Path));
     }
 
+    /// <summary>
+    /// The one scope helper this class uses: a literal configuration whose only exclusion is the
+    /// samples directory, so a test can tell an <c>exclude</c> glob decision from a file-kind one.
+    /// </summary>
+    private static SourceScope Scope()
+    {
+        return SourceScope.Parse("{\"exclude\": [\"samples/**\"]}", nameof(ManifestCheckTests));
+    }
+
     [Theory]
     [InlineData(Fresh, ManifestDriftKind.Added)]
     [InlineData(Gone, ManifestDriftKind.Removed)]
     [InlineData(Edited, ManifestDriftKind.Changed)]
     public void Compare_WithOnly_ReportsOnlyThatPath(string only, ManifestDriftKind kind)
     {
-        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(Map(), DriftedTree(), only);
+        IReadOnlyList<ManifestDrift> drift = ManifestCheck.Compare(Map(), DriftedTree(), only, Scope());
 
         ManifestDrift difference = Assert.Single(drift);
         Assert.Equal(only, difference.Path);
@@ -88,25 +97,53 @@ public sealed class ManifestCheckTests
     [Fact]
     public void Compare_WithOnly_UndriftedPath_ReturnsEmpty()
     {
-        Assert.Empty(ManifestCheck.Compare(Map(), DriftedTree(), Kept));
+        Assert.Empty(ManifestCheck.Compare(Map(), DriftedTree(), Kept, Scope()));
     }
 
     [Fact]
     public void Compare_WithOnly_UnknownSourcePath_ReturnsEmpty()
     {
-        Assert.Empty(ManifestCheck.Compare(Map(), DriftedTree(), "src/Lib/Unknown.cs"));
+        Assert.Empty(ManifestCheck.Compare(Map(), DriftedTree(), "src/Lib/Unknown.cs", Scope()));
     }
 
     [Theory]
     [InlineData("README.md")]
     [InlineData("docs/impl-map.json")]
-    [InlineData("tools/Other.cs")]
+    [InlineData("samples/Generated.cs")]
     public void Compare_WithOutOfScopeOnly_ReturnsEmpty(string only)
     {
+        // README.md and the map are not tracked file kinds; samples/Generated.cs is excluded by the
+        // scope. A pre-commit hook that passes any of them must not fail the map check.
         Dictionary<string, string> tree = DriftedTree();
         tree[only] = MapBuilder.Oid(only);
 
-        Assert.Empty(ManifestCheck.Compare(Map(), tree, only));
+        Assert.Empty(ManifestCheck.Compare(Map(), tree, only, Scope()));
+    }
+
+    [Fact]
+    public void Compare_WithOnly_ToolsSourceIsInScopeAndReported()
+    {
+        // tools/Other.cs sits outside the old src/ and tests/ roots and is an ordinary source now.
+        const string other = "tools/Other.cs";
+        Dictionary<string, string> tree = DriftedTree();
+        tree[other] = MapBuilder.Oid(other);
+
+        ManifestDrift drift = Assert.Single(ManifestCheck.Compare(Map(), tree, other, Scope()));
+
+        Assert.Equal(other, drift.Path);
+        Assert.Equal(ManifestDriftKind.Added, drift.Kind);
+    }
+
+    [Fact]
+    public void Compare_WithoutAScope_UsesTheShapeAndTrackableKindRule()
+    {
+        // The scope is optional: with none, the only filter still refuses a path that is not a
+        // tracked file kind, and still accepts a canonical source path anywhere in the repository.
+        Assert.Empty(ManifestCheck.Compare(Map(), DriftedTree(), "README.md"));
+
+        Dictionary<string, string> tree = DriftedTree();
+        tree["tools/Other.cs"] = MapBuilder.Oid("tools/Other.cs");
+        Assert.Single(ManifestCheck.Compare(Map(), tree, "tools/Other.cs"));
     }
 
     [Fact]
