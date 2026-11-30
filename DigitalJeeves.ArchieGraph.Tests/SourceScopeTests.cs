@@ -475,14 +475,20 @@ public sealed class SourceScopeMatchTests
         // Everything else stays.
         Assert.True(scope.IsSource("src/Lib/New.cs"));
         Assert.True(scope.IsSource("src/GeneratedThing.csproj"));
-        Assert.True(scope.IsSource("src1/GeneratedThing.cs"));
+
+        // **/ matches zero or more directories, so the pattern is depth-independent: the same
+        // generated name is excluded one level down and at the root alike...
+        Assert.False(scope.IsSource("src1/GeneratedThing.cs"));
+
+        // ...while a name the pattern does not cover is untouched, and a .bak is not a .cs.
+        Assert.True(scope.IsSource("src1/HandWritten.cs"));
         Assert.False(scope.IsExcluded("src/Lib/GeneratedThing.cs.bak"));
     }
 
     [Theory]
     [InlineData("A.cs", true)]
     [InlineData("docs/A.cs", true)]
-    [InlineData("src/A.csproj", true)]
+    [InlineData("src/A.csproj", false)]
     [InlineData("A.CS", false)]
     [InlineData("A.csproj", false)]
     [InlineData("A.txt", false)]
