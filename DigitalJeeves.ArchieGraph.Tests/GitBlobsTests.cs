@@ -18,16 +18,20 @@ public sealed class GitBlobsTests : IDisposable
     private const string AlphaTests = "tests/Lib.Tests/AlphaTests.cs";
     private const string Notes = "docs/Notes.cs";
     private const string Project = "src/Lib/Lib.csproj";
+    private const string Solution = "Repo.sln";
+    private const string SolutionXml = "src/Lib/Lib.slnx";
     private const string BuildProps = "Directory.Build.props";
 
     /// <summary>Everything the baseline commits that the map tracks, ordinal by path.</summary>
     private static readonly string[] BaselineSources =
     {
         BuildProps,
+        Solution,
         Notes,
         Alpha,
         Beta,
         Project,
+        SolutionXml,
         AlphaTests,
     };
 
@@ -49,8 +53,8 @@ public sealed class GitBlobsTests : IDisposable
 
     /// <summary>
     /// Commits the baseline: two library sources, a test source, a C# file outside the old
-    /// <c>src/</c>/<c>tests/</c> roots, a project file, a build file, and files the map must ignore
-    /// (a Markdown file under <c>src/</c> and a root README).
+    /// <c>src/</c>/<c>tests/</c> roots, a project file, both solution forms, a build file, and files
+    /// the map must ignore (a Markdown file under <c>src/</c> and a root README).
     /// </summary>
     private void CommitBaseline()
     {
@@ -59,6 +63,8 @@ public sealed class GitBlobsTests : IDisposable
         _repo.Write(AlphaTests, "namespace Lib.Tests;\n\npublic class AlphaTests { }\n");
         _repo.Write(Notes, "// declared outside src/ and tests/, and tracked all the same\n");
         _repo.Write(Project, "<Project Sdk=\"Microsoft.NET.Sdk\">\n</Project>\n");
+        _repo.Write(Solution, "Microsoft Visual Studio Solution File, Format Version 12.00\n");
+        _repo.Write(SolutionXml, "<Solution>\n  <Project Path=\"Lib.csproj\" />\n</Solution>\n");
         _repo.Write(BuildProps, "<Project>\n</Project>\n");
         _repo.Write("src/Lib/readme.md", "not mapped\n");
         _repo.Write("README.md", "# repo\n");
@@ -230,7 +236,7 @@ public sealed class GitBlobsTests : IDisposable
         IReadOnlyDictionary<string, string> tree = GitBlobs.WorkingTree(_repo.Root, Scope());
 
         Assert.Equal(
-            new[] { BuildProps, Notes, Alpha, Beta, Project },
+            new[] { BuildProps, Solution, Notes, Alpha, Beta, Project, SolutionXml },
             tree.Keys.OrderBy(path => path, StringComparer.Ordinal));
         Assert.Equal(_repo.Git("hash-object", "--", Alpha).Trim(), tree[Alpha]);
         Assert.NotEqual(RevParse(":" + Alpha), tree[Alpha]);
@@ -299,7 +305,7 @@ public sealed class GitBlobsTests : IDisposable
         Assert.DoesNotContain("docs/Another.cs", GitBlobs.UntrackedSources(_repo.Root, scope));
 
         // Nothing else was removed: the exclusion is one directory, not the whole set.
-        string[] remaining = { BuildProps, Alpha, Beta, Project, AlphaTests };
+        string[] remaining = { BuildProps, Solution, Alpha, Beta, Project, SolutionXml, AlphaTests };
         Assert.Equal(remaining, GitBlobs.TrackedPaths(_repo.Root, scope));
         Assert.Equal(remaining.Length, GitBlobs.Index(_repo.Root, scope).Count);
     }
