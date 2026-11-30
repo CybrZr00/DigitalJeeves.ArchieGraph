@@ -111,6 +111,7 @@ public sealed class CodeGraphSession : IDisposable
         Solution solution,
         IReadOnlyList<DiscoveredProject> projects,
         IReadOnlyList<DiscoveredProject> loadedProjects,
+        IReadOnlyList<DiscoveredProject> restoredProjects,
         IReadOnlyList<DiscoveredProject> missingAssets,
         IReadOnlyList<string> failures,
         double loadSeconds)
@@ -119,6 +120,7 @@ public sealed class CodeGraphSession : IDisposable
         _root = root;
         _projects = projects;
         _loadedProjects = loadedProjects;
+        RestoredProjects = restoredProjects;
         ProjectsMissingAssets = missingAssets;
         Solution = solution;
         WorkspaceFailures = failures;
@@ -149,6 +151,12 @@ public sealed class CodeGraphSession : IDisposable
 
     /// <summary>The discovered projects that actually loaded, ordinal by repository-relative path.</summary>
     public IReadOnlyList<DiscoveredProject> Projects => _loadedProjects;
+
+    /// <summary>
+    /// The discovered projects whose <c>obj/project.assets.json</c> was missing and which the automatic
+    /// restore was run for, ordinal by path. Empty when nothing needed restoring.
+    /// </summary>
+    public IReadOnlyList<DiscoveredProject> RestoredProjects { get; }
 
     /// <summary>
     /// The discovered projects whose <c>obj/project.assets.json</c> was still missing after the restore
@@ -217,7 +225,7 @@ public sealed class CodeGraphSession : IDisposable
             }
         }
 
-        List<DiscoveredProject> missingAssets = RestoreMissingAssets(fullRoot, present, options.Restore);
+        RestoreOutcome restored = RestoreMissingAssets(fullRoot, present, options.Restore);
 
         if (!MSBuildLocator.IsRegistered)
         {
@@ -321,7 +329,8 @@ public sealed class CodeGraphSession : IDisposable
             solution,
             projects,
             loadedProjects,
-            missingAssets,
+            restored.Restored,
+            restored.Missing,
             failures,
             load.Elapsed.TotalSeconds);
         foreach (Project project in solution.Projects)
@@ -488,8 +497,14 @@ public sealed class CodeGraphSession : IDisposable
     /// <param name="root">The repository root; the restore runs there.</param>
     /// <param name="projects">The projects that exist on disk.</param>
     /// <param name="restore">Whether restoring is allowed.</param>
-    /// <returns>The projects whose assets file is still missing after the attempt, ordinal by path.</returns>
-    private static List<DiscoveredProject> RestoreMissingAssets(
+    /// <returns>
+    /// The projects the restore was run for, and the projects whose assets file is still missing after
+    /// it, each ordinal by path and empty when there was nothing to do.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// Assets are missing and <paramref name="restore"/> is <c>false</c>, or <c>dotnet restore</c> failed.
+    /// </exception>
+    private static RestoreOutcome RestoreMissingAssets(
         string root,
         IReadOnlyList<ScopedProject> projects,
         bool restore)
@@ -497,11 +512,7 @@ public sealed class CodeGraphSession : IDisposable
         List<ScopedProject> missing = new();
         foreach (ScopedProject project in projects)
         {
-            string? directory = Path.GetDirectoryName(project.AbsolutePath);
-            string assets = Path.Combine(
-                directory ?? root,
-                AssetsRelativePath.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(assets))
+            if (!AssetsPresent(root, project.AbsolutePath))
             {
                 missing.Add(project);
             }
@@ -509,7 +520,9 @@ public sealed class CodeGraphSession : IDisposable
 
         if (missing.Count == 0)
         {
-            return new List<DiscoveredProject>();
+            return new RestoreOutcome(
+                new List<DiscoveredProject>(),
+                new List<DiscoveredProject>());
         }
 
         string names = string.Join(
@@ -521,8 +534,8 @@ public sealed class CodeGraphSession : IDisposable
             throw new InvalidOperationException(
                 missing.Count + " project(s) have no " + AssetsRelativePath
                 + ", so MSBuild cannot load them:" + Environment.NewLine + names + Environment.NewLine
-                + "run `dotnet restore <project>` for them, or drop --no-restore so codegraph restores "
-                + "them for you, then retry");
+                + "run `dotnet restore <project>` for each of them, or rerun without --no-restore so "
+                + "codegraph restores them for you");
         }
 
         Console.Error.WriteLine(
@@ -541,11 +554,7 @@ public sealed class CodeGraphSession : IDisposable
         List<DiscoveredProject> stillMissing = new();
         foreach (ScopedProject project in missing)
         {
-            string? directory = Path.GetDirectoryName(project.AbsolutePath);
-            string assets = Path.Combine(
-                directory ?? root,
-                AssetsRelativePath.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(assets))
+            if (!AssetsPresent(root, project.AbsolutePath))
             {
                 stillMissing.Add(project.Discovered);
             }
@@ -566,7 +575,17 @@ public sealed class CodeGraphSession : IDisposable
                 + "let codegraph try again on the next run");
         }
 
-        return stillMissing;
+        return new RestoreOutcome(missing.Select(project => project.Discovered).ToList(), stillMissing);
+    }
+
+    /// <summary>Returns <c>true</c> when the project beside <paramref name="absolutePath"/> has its assets file.</summary>
+    private static bool AssetsPresent(string root, string absolutePath)
+    {
+        string? directory = Path.GetDirectoryName(absolutePath);
+        string assets = Path.Combine(
+            directory ?? root,
+            AssetsRelativePath.Replace('/', Path.DirectorySeparatorChar));
+        return File.Exists(assets);
     }
 
     /// <summary>Runs one <c>dotnet restore</c> for the given projects.</summary>
@@ -625,6 +644,11 @@ public sealed class CodeGraphSession : IDisposable
     }
 
     private sealed record ScopedProject(DiscoveredProject Discovered, string AbsolutePath);
+
+    /// <summary>What the automatic restore did: the projects it ran for and the ones still without assets.</summary>
+    private sealed record RestoreOutcome(
+        IReadOnlyList<DiscoveredProject> Restored,
+        IReadOnlyList<DiscoveredProject> Missing);
 }
 
 
