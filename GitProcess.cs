@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+using System.Diagnostics;
+using System.Text;
+
 namespace DigitalJeeves.ArchieGraph;
 
 /// <summary>The exit code and captured streams of one git invocation.</summary>
@@ -53,7 +56,54 @@ public static class GitProcess
     /// <exception cref="GitBlobs.GitException">git could not be started: it is not on <c>PATH</c>.</exception>
     public static GitProcessResult Run(string workingDirectory, params string[] arguments)
     {
-        throw new NotImplementedException();
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+        ArgumentNullException.ThrowIfNull(arguments);
+
+        ProcessStartInfo startInfo = new("git")
+        {
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        // ArgumentList, never a command line string: a path with a space, a quote or $(...) has to
+        // reach git as one literal argument, and no shell may see it at all.
+        foreach (string argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        // Read-only commands: never take index.lock or refresh the index as a side effect.
+        startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+
+        Process? process;
+        try
+        {
+            process = Process.Start(startInfo);
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception)
+        {
+            throw new GitBlobs.GitException("git could not be started: " + exception.Message);
+        }
+
+        if (process == null)
+        {
+            throw new GitBlobs.GitException("git could not be started");
+        }
+
+        using (process)
+        {
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync();
+            Task<string> standardError = process.StandardError.ReadToEndAsync();
+            process.WaitForExit();
+            return new GitProcessResult(
+                process.ExitCode,
+                standardOutput.GetAwaiter().GetResult(),
+                standardError.GetAwaiter().GetResult());
+        }
     }
 
     /// <summary>Returns the non-empty records of a NUL-separated git output, in the order git printed them.</summary>
@@ -66,6 +116,27 @@ public static class GitProcess
     /// <exception cref="ArgumentNullException"><paramref name="output"/> is null.</exception>
     public static IReadOnlyList<string> SplitNul(string output)
     {
-        throw new NotImplementedException();
+        ArgumentNullException.ThrowIfNull(output);
+
+        List<string> records = new();
+        int start = 0;
+        while (start <= output.Length)
+        {
+            int end = output.IndexOf('\0', start);
+            if (end < 0)
+            {
+                end = output.Length;
+            }
+
+            if (end > start)
+            {
+                // A record is copied verbatim: a path with a newline in it must survive unchanged.
+                records.Add(output[start..end]);
+            }
+
+            start = end + 1;
+        }
+
+        return records;
     }
 }

@@ -47,7 +47,29 @@ public static class TargetFrameworkName
     /// <exception cref="ArgumentNullException"><paramref name="projectName"/> is null.</exception>
     public static string? FromProjectName(string projectName)
     {
-        throw new NotImplementedException();
+        ArgumentNullException.ThrowIfNull(projectName);
+
+        if (!projectName.EndsWith(')'))
+        {
+            return null;
+        }
+
+        int open = projectName.LastIndexOf('(');
+        if (open < 0)
+        {
+            return null;
+        }
+
+        string suffix = projectName[(open + 1)..^1];
+        if (suffix.Length == 0
+            || suffix.Contains('(', StringComparison.Ordinal)
+            || suffix.Contains(')', StringComparison.Ordinal))
+        {
+            // A project whose own name ends in "()" or ")" is not a target-framework variant.
+            return null;
+        }
+
+        return suffix;
     }
 
     /// <summary>Orders two monikers: <c>net48</c> &lt; <c>net8.0</c> &lt; <c>net10.0</c>.</summary>
@@ -72,6 +94,117 @@ public static class TargetFrameworkName
     /// </remarks>
     public static int Compare(string? left, string? right)
     {
-        throw new NotImplementedException();
+        bool leftParsed = TryParse(left, out int[] leftComponents);
+        bool rightParsed = TryParse(right, out int[] rightComponents);
+
+        if (leftParsed && rightParsed)
+        {
+            int byComponent = CompareComponents(leftComponents, rightComponents);
+            if (byComponent != 0)
+            {
+                return byComponent;
+            }
+
+            // net10.0 and net10.0-windows are the same version: break the tie ordinally so the
+            // result stays total and repeatable. FromProjectName already returns a substring of
+            // the original name, so the ordinal key is stable across runs.
+            return string.CompareOrdinal(left, right);
+        }
+
+        if (leftParsed != rightParsed)
+        {
+            // An unparsable moniker (`netstandard2.0`, a name that is not a moniker at all) sorts
+            // below every parsable one, and null sorts below everything unparsable.
+            return leftParsed ? 1 : -1;
+        }
+
+        return string.CompareOrdinal(left ?? "", right ?? "");
+    }
+
+    /// <summary>Splits a moniker into numeric components, or reports that it is not one.</summary>
+    /// <param name="moniker">For example <c>net48</c>, <c>net472</c>, <c>net10.0</c>.</param>
+    /// <param name="components">The components in order.</param>
+    /// <returns><c>true</c> when the moniker is a .NET target framework name.</returns>
+    private static bool TryParse(string? moniker, out int[] components)
+    {
+        components = Array.Empty<int>();
+
+        if (moniker == null || moniker.Length <= 3
+            || !moniker.StartsWith("net", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string rest = moniker[3..];
+
+        // A platform suffix (net10.0-windows) keeps the version that precedes it; the ordinal tie
+        // break in Compare keeps the two written forms distinct and ordered.
+        int dash = rest.IndexOf('-');
+        if (dash >= 0)
+        {
+            rest = rest[..dash];
+        }
+
+        if (rest.Length == 0)
+        {
+            return false;
+        }
+
+        if (rest.Contains('.', StringComparison.Ordinal))
+        {
+            string[] parts = rest.Split('.');
+            components = new int[parts.Length];
+            for (int index = 0; index < parts.Length; index++)
+            {
+                // int.TryParse rejects an empty part, a sign, whitespace and an overflow: none of
+                // them is a framework version component.
+                if (parts[index].Length == 0
+                    || !int.TryParse(parts[index], System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out components[index]))
+                {
+                    components = Array.Empty<int>();
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // Undotted: the framework name writes one digit per component, so net472 is 4.7.2 and not
+        // 472, and net48 is 4.8 rather than 48.
+        components = new int[rest.Length];
+        for (int index = 0; index < rest.Length; index++)
+        {
+            char character = rest[index];
+            if (character is < '0' or > '9')
+            {
+                components = Array.Empty<int>();
+                return false;
+            }
+
+            components[index] = character - '0';
+        }
+
+        return true;
+    }
+
+    /// <summary>Compares component lists numerically, treating a missing component as zero.</summary>
+    /// <param name="left">The first list.</param>
+    /// <param name="right">The second list.</param>
+    /// <returns>The numeric comparison, or zero when the versions are equal.</returns>
+    private static int CompareComponents(int[] left, int[] right)
+    {
+        int length = Math.Max(left.Length, right.Length);
+        for (int index = 0; index < length; index++)
+        {
+            int leftValue = index < left.Length ? left[index] : 0;
+            int rightValue = index < right.Length ? right[index] : 0;
+            if (leftValue != rightValue)
+            {
+                return leftValue < rightValue ? -1 : 1;
+            }
+        }
+
+        return 0;
     }
 }
