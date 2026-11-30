@@ -688,9 +688,10 @@ public static class Program
     }
 
     /// <summary>
-    /// Keys the query cache on the resolved scope, the discovered projects, the requested framework,
-    /// the query, and the identity of every tracked source file as the working tree has it. A cache
-    /// entry computed under another scope, or answering for code that is gone, would be a lie.
+    /// Keys the query cache on the extraction rules, the resolved scope, the discovered projects, the
+    /// requested framework, the query, and the identity of every tracked source file as the working
+    /// tree has it. A cache entry computed by older rules or under another scope, or answering for code
+    /// that is gone, would be a lie.
     /// </summary>
     private static string CallerCacheKey(
         string root,
@@ -701,7 +702,8 @@ public static class Program
         int depth)
     {
         StringBuilder key = new();
-        key.Append(scope.ConfigHash).Append('\n')
+        key.Append(ImplMap.ToolId).Append('\n')
+            .Append(scope.ConfigHash).Append('\n')
             .Append(tfm ?? "(auto)").Append('\n')
             .Append(depth).Append('\n')
             .Append(symbol).Append('\n');

@@ -69,7 +69,7 @@ public sealed record EmitResult(
 /// keeps its highest framework and records a warning.
 /// </param>
 /// <param name="Restore">
-/// Whether a project with no <c>obj/project.assets.json</c> may be restored with one
+/// Whether a project with no <c>obj/project.assets.json</c> may be restored with
 /// <c>dotnet restore</c> before loading. <c>false</c> turns the missing assets into an error instead,
 /// which is what <c>--no-restore</c> asks for.
 /// </param>
@@ -521,8 +521,8 @@ public sealed class CodeGraphSession : IDisposable
     }
 
     /// <summary>
-    /// Restores every selected project that has no assets, in one <c>dotnet restore</c>, or refuses when
-    /// told not to restore.
+    /// Restores every selected project that has no assets, one <c>dotnet restore</c> at a time, or refuses
+    /// when told not to restore.
     /// </summary>
     /// <param name="root">The repository root; the restore runs there.</param>
     /// <param name="projects">The projects that exist on disk.</param>
@@ -532,7 +532,8 @@ public sealed class CodeGraphSession : IDisposable
     /// it, each ordinal by path and empty when there was nothing to do.
     /// </returns>
     /// <exception cref="InvalidOperationException">
-    /// Assets are missing and <paramref name="restore"/> is <c>false</c>, or <c>dotnet restore</c> failed.
+    /// Assets are missing and <paramref name="restore"/> is <c>false</c>, or <c>dotnet restore</c> failed
+    /// for at least one project; the message lists every project that failed.
     /// </exception>
     private static RestoreOutcome RestoreMissingAssets(
         string root,
@@ -570,13 +571,36 @@ public sealed class CodeGraphSession : IDisposable
 
         Console.Error.WriteLine(
             "codegraph: " + missing.Count + " project(s) have no " + AssetsRelativePath
-            + "; running `dotnet restore` once for them:");
+            + "; running `dotnet restore` for them, one project at a time:");
         foreach (ScopedProject project in missing)
         {
             Console.Error.WriteLine("  " + project.Discovered.RelativePath);
         }
 
-        RunDotnetRestore(root, missing.Select(project => project.AbsolutePath).ToList());
+        // `dotnet restore` accepts a single project. It restores that project's references too, so
+        // check again before each run. A failure doesn't stop the loop: one run should name every
+        // project that needs attention.
+        List<string> restoreFailures = new();
+        foreach (ScopedProject project in missing)
+        {
+            if (AssetsPresent(root, project.AbsolutePath))
+            {
+                continue;
+            }
+
+            string? failure = RunDotnetRestore(root, project.AbsolutePath);
+            if (failure != null)
+            {
+                restoreFailures.Add(project.Discovered.RelativePath + " " + failure);
+            }
+        }
+
+        if (restoreFailures.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "dotnet restore failed for " + restoreFailures.Count + " project(s):" + Environment.NewLine
+                + string.Join(Environment.NewLine, restoreFailures));
+        }
 
         // A restore can report success and still leave a project without assets (a target framework it
         // does not support, a private feed, a project outside the solution). Report that as a warning
@@ -618,8 +642,10 @@ public sealed class CodeGraphSession : IDisposable
         return File.Exists(assets);
     }
 
-    /// <summary>Runs one <c>dotnet restore</c> for the given projects.</summary>
-    private static void RunDotnetRestore(string root, IReadOnlyList<string> projectPaths)
+    /// <summary>Runs <c>dotnet restore</c> for one project.</summary>
+    /// <returns><c>null</c> on success, otherwise the exit code followed by what the restore printed.</returns>
+    /// <exception cref="InvalidOperationException">dotnet could not be started.</exception>
+    private static string? RunDotnetRestore(string root, string projectPath)
     {
         // This is the one place outside git plumbing that starts a process: the restore must happen
         // before MSBuild loads anything, and `dotnet restore` is the only supported way to do it.
@@ -634,10 +660,7 @@ public sealed class CodeGraphSession : IDisposable
         };
 
         startInfo.ArgumentList.Add("restore");
-        foreach (string projectPath in projectPaths)
-        {
-            startInfo.ArgumentList.Add(projectPath);
-        }
+        startInfo.ArgumentList.Add(projectPath);
 
         Process? process;
         try
@@ -664,12 +687,9 @@ public sealed class CodeGraphSession : IDisposable
             process.WaitForExit();
             string output = standardOutput.GetAwaiter().GetResult();
             string error = standardError.GetAwaiter().GetResult();
-            if (process.ExitCode != 0)
-            {
-                throw new InvalidOperationException(
-                    "dotnet restore failed with exit code " + process.ExitCode + ":"
-                    + Environment.NewLine + (error + output).Trim());
-            }
+            return process.ExitCode == 0
+                ? null
+                : "(exit code " + process.ExitCode + "):" + Environment.NewLine + (error + output).Trim();
         }
     }
 
@@ -716,6 +736,10 @@ public static class RoslynGraph
         Dictionary<INamedTypeSymbol, ImplMapNode> nodesBySymbol =
             new(SymbolEqualityComparer.Default);
         Dictionary<string, ImplMapNode> nodesById = new(StringComparer.Ordinal);
+
+        // The types each assembly declares, so that a reference into a compiled copy of a mapped
+        // library (one consumed as a NuGet package) can be traced back to its source.
+        Dictionary<string, HashSet<string>> typeIdsByAssembly = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> seenTypeIds = new(StringComparer.Ordinal);
         Dictionary<string, int> typesPerProject = new(StringComparer.Ordinal);
         Dictionary<string, double> phases = new(StringComparer.Ordinal);
@@ -745,6 +769,14 @@ public static class RoslynGraph
                 {
                     sourceTypeIds.Add(typeId);
                 }
+
+                string assembly = compilation.Assembly.Identity.Name;
+                if (!typeIdsByAssembly.TryGetValue(assembly, out HashSet<string>? declared))
+                {
+                    typeIdsByAssembly[assembly] = declared = new HashSet<string>(StringComparer.Ordinal);
+                }
+
+                declared.Add(typeId);
 
                 // One type can be declared twice in a single load: a repository that links shared
                 // sources into its test project (the pattern this tool recommends) has the same source
@@ -856,7 +888,7 @@ public static class RoslynGraph
                 foreach (SimpleNameSyntax name in syntaxRoot.DescendantNodes().OfType<SimpleNameSyntax>())
                 {
                     if (model.GetSymbolInfo(name).Symbol is not INamedTypeSymbol target
-                        || !nodesBySymbol.TryGetValue(target, out ImplMapNode? targetNode))
+                        || FindNode(nodesById, typeIdsByAssembly, target) is not ImplMapNode targetNode)
                     {
                         continue;
                     }
@@ -940,7 +972,7 @@ public static class RoslynGraph
                     foreach (SimpleNameSyntax name in method.DescendantNodes().OfType<SimpleNameSyntax>())
                     {
                         if (model.GetSymbolInfo(name).Symbol is INamedTypeSymbol named
-                            && nodesBySymbol.TryGetValue(named, out ImplMapNode? node)
+                            && FindNode(nodesById, typeIdsByAssembly, named) is ImplMapNode node
                             && sourceTypeIds.Contains(node.Id))
                         {
                             exercises.Add(node.Id);
@@ -1041,9 +1073,13 @@ public static class RoslynGraph
             List<ISymbol> next = new();
             foreach (ISymbol target in current)
             {
-                IEnumerable<SymbolCallerInfo> callers = await SymbolFinder
-                    .FindCallersAsync(target, session.Solution)
-                    .ConfigureAwait(false);
+                List<SymbolCallerInfo> callers = new();
+                foreach (ISymbol candidate in WithPackagedCopies(session, target))
+                {
+                    callers.AddRange(await SymbolFinder
+                        .FindCallersAsync(candidate, session.Solution)
+                        .ConfigureAwait(false));
+                }
 
                 foreach (SymbolCallerInfo caller in callers)
                 {
@@ -1093,6 +1129,38 @@ public static class RoslynGraph
         });
 
         return sites;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="symbol"/>, then the compiled copies of it that projects consuming its
+    /// assembly as a package bind to. Their calls name the copy, so each one has to be searched too.
+    /// </summary>
+    private static IEnumerable<ISymbol> WithPackagedCopies(CodeGraphSession session, ISymbol symbol)
+    {
+        yield return symbol;
+
+        string? id = DocumentationCommentId.CreateDeclarationId(symbol);
+        string? assembly = symbol.ContainingAssembly?.Identity.Name;
+        if (string.IsNullOrEmpty(id) || assembly == null)
+        {
+            yield break;
+        }
+
+        // One search per package version: consumers may reference different ones.
+        HashSet<AssemblyIdentity> searched = new();
+        foreach ((_, Compilation compilation) in session.GetCompilations())
+        {
+            foreach (ISymbol copy in DocumentationCommentId.GetSymbolsForDeclarationId(id, compilation))
+            {
+                if (copy.ContainingAssembly is IAssemblySymbol owner
+                    && string.Equals(owner.Identity.Name, assembly, StringComparison.OrdinalIgnoreCase)
+                    && !copy.Locations.Any(location => location.IsInSource)
+                    && searched.Add(owner.Identity))
+                {
+                    yield return copy;
+                }
+            }
+        }
     }
 
     /// <summary>Resolves a command-line symbol against the scoped compilations.</summary>
@@ -1193,6 +1261,42 @@ public static class RoslynGraph
         return name is "FactAttribute" or "TheoryAttribute"
             or "TestAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute"
             || name.StartsWith("TestCase", StringComparison.Ordinal);
+    }
+
+    /// <summary>Returns the node for a referenced type, or <c>null</c> when the map has none.</summary>
+    /// <remarks>
+    /// <para>
+    /// The symbol a reference binds to is often not the one the node was built from. A constructed
+    /// generic (<c>Repo&lt;Order&gt;</c>) differs from its definition, a type seen from a project with a
+    /// different set of framework references arrives as a retargeted copy, and a library consumed as
+    /// a NuGet package arrives from the compiled assembly. None of those compares equal, so the lookup
+    /// goes through the definition's id, which is what the map keys on.
+    /// </para>
+    /// <para>
+    /// A compiled type counts only when a loaded project with the same assembly name declares it:
+    /// a framework or third-party type must not match a source type that happens to share its name.
+    /// </para>
+    /// </remarks>
+    private static ImplMapNode? FindNode(
+        IReadOnlyDictionary<string, ImplMapNode> nodesById,
+        IReadOnlyDictionary<string, HashSet<string>> typeIdsByAssembly,
+        INamedTypeSymbol symbol)
+    {
+        INamedTypeSymbol definition = symbol.OriginalDefinition;
+        if (definition.Locations.Any(location => location.IsInSource))
+        {
+            return nodesById.GetValueOrDefault(ImplMap.TypeNodeId(definition.ToDisplayString()));
+        }
+
+        // The assembly is checked before the id is built: most references are to framework types.
+        if (definition.ContainingAssembly is not IAssemblySymbol assembly
+            || !typeIdsByAssembly.TryGetValue(assembly.Identity.Name, out HashSet<string>? declared))
+        {
+            return null;
+        }
+
+        string id = ImplMap.TypeNodeId(definition.ToDisplayString());
+        return declared.Contains(id) ? nodesById.GetValueOrDefault(id) : null;
     }
 
     private static string KindOf(

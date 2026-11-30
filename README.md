@@ -40,12 +40,17 @@ when no project loads at all.
 
 - .NET 10 SDK, or Visual Studio with MSBuild for .NET 10. Projects are loaded through
   `MSBuildLocator`, which needs a matching MSBuild installed on the machine that runs the tool.
+- The Roslyn packages the tool references (5.12.0) must be at least as new as the compiler in the SDK
+  that loads your projects. An older Roslyn cannot load that SDK's source generators, so Razor
+  projects, among others, are reported as not compiling. When a newer SDK appears, raise the
+  `Microsoft.CodeAnalysis.*` versions in the `.csproj`.
 - `git` on `PATH`. The tool must be run from inside the target repository's work tree. It finds
   the root with `git rev-parse --show-toplevel`.
 - A restored repository is **not** required: if a discovered project has no
   `obj/project.assets.json`, the tool prints which projects are missing assets and runs
-  `dotnet restore` for them once, then loads them. Pass `--no-restore` to turn that off and get an
-  error naming the same projects and both remedies instead.
+  `dotnet restore` for them one project at a time, then loads them. If any of those restores fails,
+  the run stops and lists every project that failed. Pass `--no-restore` to turn restoring off and
+  get an error naming the same projects and both remedies instead.
 
 ## Build
 
@@ -69,20 +74,62 @@ loaded in the test host.
 - Unit tests cover the map's canonical form and invariants, the drift check, `query`'s ranking and
   report, configuration parsing and glob matching. They need nothing installed.
 - The tests tagged `Category=RequiresGit` (`GitBlobsTests`, `GitProcessTests`, `SourceScopeTests`,
-  `ProjectDiscoveryTests`) create throwaway repositories under the temp directory and need `git` on
-  `PATH`. On a machine without git, run the rest with:
+  `ProjectDiscoveryTests` and the integration test) create throwaway repositories under the temp
+  directory and need `git` on `PATH`. On a machine without git, run the rest with:
 
   ```powershell
   dotnet test DigitalJeeves.ArchieGraph.slnx --filter "Category!=RequiresGit"
   ```
 
 Project loading and extraction (`CodeGraphSession`, `RoslynGraph`) and the command-line host
-(`Program`) are deliberately not unit tested. Testing them needs a fixture repository and MSBuild
-registered once per process, so it belongs in a separate integration project.
+(`Program`) are not unit tested, because they need a real repository and MSBuild. The separate
+`DigitalJeeves.ArchieGraph.IntegrationTests` project covers the main paths: it builds the tool, runs
+it as its own process against small unrestored repositories, and checks the map's edges and the
+callers it finds. It takes around half a minute; skip it with `--filter "Category!=Integration"`.
+
+## Install as a tool
+
+The project packs as a .NET tool with the command `codegraph`. Pack it, then push the package to a
+feed your repositories can reach (a folder share works):
+
+```powershell
+dotnet pack DigitalJeeves.ArchieGraph.csproj
+```
+
+```powershell
+dotnet nuget push bin/Release/DigitalJeeves.ArchieGraph.1.2.0.nupkg --source <feed>
+```
+
+At the root of each repository you want to map, create a tool manifest if the root has none, then
+install into it:
+
+```powershell
+dotnet new tool-manifest
+```
+
+```powershell
+dotnet tool install DigitalJeeves.ArchieGraph
+```
+
+Add `--add-source <feed>` to the install if the repository's `NuGet.config` doesn't list the feed.
+Commit the `dotnet-tools.json` the SDK creates (older SDKs put it in `.config/`). After a fresh
+clone, `dotnet tool restore` fetches the tool. A subfolder with its own manifest marked `isRoot`
+hides the one at the root, so run the tool from outside such folders.
+
+To release a change, raise `Version` in `DigitalJeeves.ArchieGraph.csproj`, pack and push again,
+then run `dotnet tool update DigitalJeeves.ArchieGraph` in each repository. NuGet keeps the first
+copy of a version it downloads, so a rebuilt package with the same number is ignored. The tool needs
+the .NET 10 runtime.
 
 ## Usage
 
-Run from anywhere inside the target repository:
+Run from anywhere inside the target repository. With the tool installed:
+
+```powershell
+dotnet tool run codegraph -- <command> [options]
+```
+
+Or from a source checkout:
 
 ```powershell
 dotnet run --project <path-to>/DigitalJeeves.ArchieGraph.csproj -c Release -- <command> [options]
@@ -127,7 +174,8 @@ codegraph: scope
 codegraph: root solutions
   DigitalJeeves.ArchieGraph.slnx
 
-codegraph: 2 project(s) to load
+codegraph: 3 project(s) to load
+  test   DigitalJeeves.ArchieGraph.IntegrationTests/DigitalJeeves.ArchieGraph.IntegrationTests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
   test   DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
   source DigitalJeeves.ArchieGraph.csproj  (no test evidence)
 ```
@@ -215,11 +263,21 @@ are recorded as tests.
   `[TestMethod*]`/`[DataTestMethod]` method in a test project, listing the source types its body
   names. Hints, not coverage.
 
+### Libraries consumed as packages
+
+If one project uses another of your libraries through a `PackageReference`, load both: the library's
+project has to be among those discovery selects (check any `include` globs). References to the
+packaged types are then recorded against the library's source, and `callers` follows them too. Types
+are matched by assembly name and full type name. What the map describes is the source in your working
+tree, which can be ahead of the package version a consumer references; a type or member that no
+longer exists in the source is not linked. Only C# libraries are mapped.
+
 Output is deterministic: two emits over the same tree are byte-identical.
 
-`callers` results are cached under `%TEMP%/codegraph-cache/callers`. The cache key includes the
-configuration hash, the discovered projects, the requested framework and every tracked source file's
-identity, so editing the code or the configuration invalidates it. Pass `--no-cache` to bypass it.
+`callers` results are cached under `%TEMP%/codegraph-cache/callers`. The cache key includes the tool
+version, the configuration hash, the discovered projects, the requested framework and every tracked
+source file's identity, so upgrading the tool or editing the code or the configuration invalidates it.
+Pass `--no-cache` to bypass it.
 
 ### Exit codes
 

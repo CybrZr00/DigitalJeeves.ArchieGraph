@@ -128,7 +128,7 @@ public sealed class ImplMapTests
 
         Assert.DoesNotContain('\r', text);
         Assert.EndsWith("}\n", text, StringComparison.Ordinal);
-        Assert.StartsWith("{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.1.0\",\n", text, StringComparison.Ordinal);
+        Assert.StartsWith("{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.2.0\",\n", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -186,7 +186,7 @@ public sealed class ImplMapTests
         string text = ImplMap.Serialize(new ImplMapDocument());
 
         Assert.Equal(
-            "{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.1.0\",\n  \"sources\": {\n  },\n"
+            "{\n  \"schema\": 1,\n  \"tool\": \"codegraph/1.2.0\",\n  \"sources\": {\n  },\n"
             + "  \"nodes\": [\n  ],\n  \"edges\": [\n  ],\n  \"tests\": [\n  ]\n}\n",
             text);
     }

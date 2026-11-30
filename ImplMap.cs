@@ -48,7 +48,7 @@ public static class ImplMap
     public const int CurrentSchema = 1;
 
     /// <summary>The value of the document's <c>tool</c> field; bump it with the extraction rules.</summary>
-    public const string ToolId = "codegraph/1.1.0";
+    public const string ToolId = "codegraph/1.2.0";
 
     /// <summary>The node id of a named type, for example <c>T:Jackcess.Impl.TableImpl</c>.</summary>
     /// <param name="displayName">The type's display name, including its namespace.</param>
