@@ -345,6 +345,36 @@ public sealed class CodeGraphSession : IDisposable
         return session;
     }
 
+    /// <summary>
+    /// The framework a caller falls back to when it names none. Empty means "let discovery choose each
+    /// project's highest", which is what <see cref="SessionOptions"/> already does by default.
+    /// </summary>
+    /// <remarks>
+    /// TRANSITIONAL: this member and the two overloads below exist only while a caller still on the
+    /// pre-discovery signatures compiles against this file; they are removed as soon as that caller
+    /// moves to <see cref="OpenAsync(string, IReadOnlyList{DiscoveredProject}, SessionOptions?)"/> and
+    /// <c>EmitAsync(CodeGraphSession, string, SourceScope, bool)</c>. Nothing new should call them.
+    /// </remarks>
+    public const string DefaultTfm = "";
+
+    /// <summary>
+    /// Discovers the projects of <paramref name="root"/> and opens them, for a caller that does not run
+    /// discovery itself.
+    /// </summary>
+    /// <param name="root">The repository root, absolute.</param>
+    /// <param name="tfm">A framework to keep where a project targets several; blank means auto-select.</param>
+    /// <returns>The loaded session, to be disposed when the query is finished.</returns>
+    /// <remarks>TRANSITIONAL: prefer passing the <see cref="DiscoveredProject"/> list Program discovery produced.</remarks>
+    public static Task<CodeGraphSession> OpenAsync(string root, string tfm)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        SourceScope scope = SourceScope.Load(root);
+        return OpenAsync(
+            root,
+            ProjectDiscovery.Discover(root, scope).Projects,
+            new SessionOptions(string.IsNullOrWhiteSpace(tfm) ? null : tfm));
+    }
+
     /// <summary>Returns the scoped projects with their compilations, ordinal by project path.</summary>
     /// <returns>The loaded project pairs.</returns>
     public IReadOnlyList<(Project Project, Compilation Compilation)> GetCompilations()
@@ -685,6 +715,8 @@ public static class RoslynGraph
         // Nodes.
         Dictionary<INamedTypeSymbol, ImplMapNode> nodesBySymbol =
             new(SymbolEqualityComparer.Default);
+        Dictionary<string, ImplMapNode> nodesById = new(StringComparer.Ordinal);
+        HashSet<string> seenTypeIds = new(StringComparer.Ordinal);
         Dictionary<string, int> typesPerProject = new(StringComparer.Ordinal);
         Dictionary<string, double> phases = new(StringComparer.Ordinal);
         List<string> compilationErrorSamples = new();
@@ -714,6 +746,21 @@ public static class RoslynGraph
                     sourceTypeIds.Add(typeId);
                 }
 
+                // One type can be declared twice in a single load: a repository that links shared
+                // sources into its test project (the pattern this tool recommends) has the same source
+                // file in two assemblies, so SymbolEqualityComparer sees two symbols carrying one id.
+                // The id is what the map keys on, so the second declaration is pointed at the node
+                // already built instead of adding a node that ImplMap.Validate would reject.
+                if (!seenTypeIds.Add(typeId))
+                {
+                    if (nodesById.TryGetValue(typeId, out ImplMapNode? existing))
+                    {
+                        nodesBySymbol[type] = existing;
+                    }
+
+                    continue;
+                }
+
                 Location? location = PrimaryLocation(type, root, sources);
                 ImplMapNode node = new()
                 {
@@ -724,12 +771,8 @@ public static class RoslynGraph
                     Visibility = VisibilityOf(type),
                 };
 
-                if (nodesBySymbol.ContainsKey(type))
-                {
-                    continue;
-                }
-
                 nodesBySymbol[type] = node;
+                nodesById[typeId] = node;
                 document.Nodes.Add(node);
                 projectTypes++;
             }
@@ -951,6 +994,21 @@ public static class RoslynGraph
             session.WorkspaceFailures,
             typesPerProject,
             phases);
+    }
+
+    /// <summary>
+    /// Extracts the map from the working tree, loading the repository's scope itself.
+    /// </summary>
+    /// <param name="session">The loaded session.</param>
+    /// <param name="root">The repository root.</param>
+    /// <param name="allEdges">Keep intra-file edges as well as cross-file edges.</param>
+    /// <returns>The document and the measurements the acceptance gate records.</returns>
+    /// <remarks>TRANSITIONAL: prefer <c>EmitAsync(session, root, scope, allEdges)</c> with the scope Program already built.</remarks>
+    public static Task<EmitResult> EmitAsync(CodeGraphSession session, string root, bool allEdges)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        return EmitAsync(session, root, SourceScope.Load(root), allEdges);
     }
 
     /// <summary>Finds the call sites of <paramref name="symbolText"/> up to <paramref name="depth"/> levels.</summary>
