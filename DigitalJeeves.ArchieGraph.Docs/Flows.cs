@@ -68,7 +68,7 @@ public static class Flows
             start.Key,
             entry.Entry switch
             {
-                "http" => entry.Route ?? MemberOf(entry.Name),
+                "http" => RequestLabel(entry.Route ?? MemberOf(entry.Name)),
                 "main" => "start",
                 _ => MemberOf(entry.Name),
             }));
@@ -94,18 +94,27 @@ public static class Flows
     }
 
     /// <summary>
-    /// The flows most worth drawing: those that reach furthest, spread across different kinds of
-    /// entry point and different starting types.
+    /// The flows most worth drawing: those that move data furthest while staying small enough to
+    /// follow, spread across different kinds of entry point and different starting types. Startup
+    /// code, which is mostly registration, is drawn only when there is nothing else.
     /// </summary>
     public static IReadOnlyList<Flow> Suggest(CodeModel model, int count)
     {
         ArgumentNullException.ThrowIfNull(model);
-        List<(Flow Flow, FactsMethod Entry, int Score)> ranked = Analysis.EntryPoints(model)
+        List<(Flow Flow, FactsMethod Entry)> walked = Analysis.EntryPoints(model)
             .Select(entry => (Flow: Build(model, entry.Id)!, Entry: entry))
             .Where(pair => pair.Flow.Messages.Count > 1)
+            .ToList();
+        if (walked.Any(pair => pair.Entry.Entry != "main"))
+        {
+            walked.RemoveAll(pair => pair.Entry.Entry == "main");
+        }
+
+        List<(Flow Flow, FactsMethod Entry, int Score)> ranked = walked
             .Select(pair => (pair.Flow, pair.Entry,
-                Score: (pair.Flow.Externals * 12) + (pair.Flow.Participants.Count * 4)
-                    + Math.Min(pair.Flow.Messages.Count, 30) - (pair.Entry.Entry == "main" ? 15 : 0)))
+                Score: (pair.Flow.Externals * 20) + (Math.Min(pair.Flow.Participants.Count, 8) * 4)
+                    + Math.Min(pair.Flow.Messages.Count, 20)
+                    - Math.Max(0, pair.Flow.Messages.Count - 25) - (pair.Flow.Truncated ? 10 : 0)))
             .OrderByDescending(entry => entry.Score)
             .ThenBy(entry => entry.Flow.EntryId, StringComparer.Ordinal)
             .ToList();
@@ -137,7 +146,7 @@ public static class Flows
     }
 
     /// <summary>The flow as one or more sequence diagrams, each small enough to read.</summary>
-    public static IReadOnlyList<DiagramSource> Sequence(Flow flow, int messagesPerPart = 20, int participantsPerPart = 10)
+    public static IReadOnlyList<DiagramSource> Sequence(Flow flow, int messagesPerPart = 20, int participantsPerPart = 7)
     {
         ArgumentNullException.ThrowIfNull(flow);
         List<(int First, List<FlowMessage> Messages)> parts = new();
@@ -205,10 +214,10 @@ public static class Flows
     }
 
     /// <summary>
-    /// Where the data goes: the code grouped by project, arrows to and from what lies outside it. When
-    /// a flow is large, only the paths that lead outside are drawn.
+    /// Where the data goes: the code grouped by project, with arrows to and from what lies outside
+    /// it. Only the paths that lead outside are drawn when there are any.
     /// </summary>
-    public static DiagramSource DataFlow(Flow flow, IReadOnlyDictionary<string, string> projectNames, int maximumArrows = 24)
+    public static DiagramSource DataFlow(Flow flow, IReadOnlyDictionary<string, string> projectNames, int maximumArrows = 16)
     {
         ArgumentNullException.ThrowIfNull(flow);
         ArgumentNullException.ThrowIfNull(projectNames);
@@ -220,7 +229,7 @@ public static class Flows
             .ToList();
 
         bool pruned = false;
-        if (arrows.Count > maximumArrows && flow.Externals > 0)
+        if (flow.Externals > 0)
         {
             // Keep the arrows that lead, directly or through other code, to something outside it.
             HashSet<string> leads = flow.Participants.Where(participant => participant.External != null)
@@ -288,8 +297,11 @@ public static class Flows
 
         foreach (((string from, string to, bool inbound), List<(int Number, string Label)> steps) in arrows)
         {
-            string label = string.Join("<br/>", steps.Take(3).Select(step => step.Number + ". " + Mermaid.Escape(step.Label)))
-                + (steps.Count > 3 ? "<br/>and " + (steps.Count - 3) + " more" : "");
+            // The step numbers, then up to two operation names: the full list follows the diagram.
+            List<string> operations = steps.Select(step => MemberOf(step.Label)).Distinct(StringComparer.Ordinal).ToList();
+            string label = Numbers(steps.Select(step => step.Number)) + "<br/>"
+                + Mermaid.Escape(string.Join(", ", operations.Take(2)))
+                + (operations.Count > 2 ? " +" + (operations.Count - 2) : "");
 
             // A read is drawn from the source of the data to the code that receives it.
             text.Append("  ").Append(ids[inbound ? to : from])
@@ -315,9 +327,12 @@ public static class Flows
             FlowParticipant to = flow.Participant(message.To);
             if (message.From == Actor)
             {
+                string actor = "The " + from.Label.ToLowerInvariant();
                 return message.Label == "start"
-                    ? "The " + from.Label.ToLowerInvariant() + " starts " + to.Label + "."
-                    : "The " + from.Label.ToLowerInvariant() + " calls " + message.Label + " on " + to.Label + ".";
+                    ? actor + " starts " + to.Label + "."
+                    : message.Label.EndsWith(" request", StringComparison.Ordinal)
+                        ? actor + " sends a " + message.Label + " to " + to.Label + "."
+                        : actor + " calls " + message.Label + " on " + to.Label + ".";
             }
 
             if (to.External == null)
@@ -361,6 +376,38 @@ public static class Flows
             "ExecuteReader", "ExecuteScalar", "FromSql", "OpenRead", "OpenText", "Contains",
         };
         return reading.Any(verb => member.StartsWith(verb, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The label of the arrow that starts an HTTP flow. A long route would stretch the diagram, and
+    /// the heading already shows it, so then only the verb is kept.
+    /// </summary>
+    private static string RequestLabel(string route)
+    {
+        int space = route.IndexOf(' ', StringComparison.Ordinal);
+        return route.Length <= 30 || space < 0 ? route : route[..space] + " request";
+    }
+
+    /// <summary>Writes ascending step numbers compactly: 1, 2, 3, 7 becomes "1-3, 7".</summary>
+    internal static string Numbers(IEnumerable<int> numbers)
+    {
+        List<(int First, int Last)> ranges = new();
+        foreach (int number in numbers)
+        {
+            if (ranges.Count > 0 && number == ranges[^1].Last + 1)
+            {
+                ranges[^1] = (ranges[^1].First, number);
+            }
+            else
+            {
+                ranges.Add((number, number));
+            }
+        }
+
+        IEnumerable<string> written = ranges.Select(range => range.First == range.Last
+            ? range.First.ToString()
+            : range.First + (range.Last == range.First + 1 ? ", " : "-") + range.Last);
+        return string.Join(", ", written.Take(5)) + (ranges.Count > 5 ? " ..." : "");
     }
 
     private static string MemberOf(string name)

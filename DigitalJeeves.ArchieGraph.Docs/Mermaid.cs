@@ -55,13 +55,137 @@ public static class Mermaid
         };
     }
 
+    /// <summary>Above this many projects, the overview draws families of projects instead.</summary>
+    public const int MaximumProjects = 18;
+
     /// <summary>
     /// How the projects depend on each other, and which of them reach databases, services or files.
+    /// A large repository is drawn as families of projects that share the first part of their name.
     /// </summary>
     public static DiagramSource ProjectOverview(CodeModel model, bool includeTests = false)
     {
         ArgumentNullException.ThrowIfNull(model);
         List<ProjectInfo> shown = model.Projects.Where(project => includeTests || !project.IsTest).ToList();
+        if (shown.Count <= MaximumProjects)
+        {
+            return Projects(model, shown, includeTests);
+        }
+
+        // Families: "Shop.Api" and "Shop.Core" are both "Shop". The smallest share one box.
+        List<IGrouping<string, ProjectInfo>> families = shown
+            .GroupBy(project => project.Name.Split('.')[0], StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(group => group.Count())
+            .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        const int MaximumFamilies = 12;
+        Dictionary<string, string> familyOf = new(StringComparer.OrdinalIgnoreCase);
+        List<(string Id, string Label, string Detail)> boxes = new();
+        int kept = families.Count > MaximumFamilies ? MaximumFamilies - 1 : families.Count;
+        for (int index = 0; index < kept; index++)
+        {
+            IGrouping<string, ProjectInfo> family = families[index];
+            string id = "f" + index;
+            foreach (ProjectInfo project in family)
+            {
+                familyOf[project.Path] = id;
+            }
+
+            boxes.Add(family.Count() == 1
+                ? (id, family.First().Name, family.First().Kind)
+                : (id, family.Key, family.Count() + " projects"));
+        }
+
+        List<ProjectInfo> rest = families.Skip(kept).SelectMany(family => family).ToList();
+        if (rest.Count > 0)
+        {
+            foreach (ProjectInfo project in rest)
+            {
+                familyOf[project.Path] = "other";
+            }
+
+            boxes.Add(("other", "Other projects", rest.Count + " projects"));
+        }
+
+        StringBuilder text = new("flowchart LR\n");
+        foreach ((string id, string label, string detail) in boxes)
+        {
+            text.Append("  ").Append(id).Append("[\"").Append(Escape(label)).Append("<br/><small>")
+                .Append(Escape(detail)).Append("</small>\"]\n");
+        }
+
+        foreach ((string from, string to, int count) in model.ProjectEdges(includeTests)
+            .Where(edge => familyOf.ContainsKey(edge.From) && familyOf.ContainsKey(edge.To))
+            .GroupBy(edge => (From: familyOf[edge.From], To: familyOf[edge.To]))
+            .Where(group => group.Key.From != group.Key.To)
+            .Select(group => (group.Key.From, group.Key.To, group.Sum(edge => edge.Count)))
+            .OrderBy(edge => edge.From, StringComparer.Ordinal)
+            .ThenBy(edge => edge.To, StringComparer.Ordinal))
+        {
+            text.Append("  ").Append(from).Append(" -->|\"").Append(count).Append("\"| ").Append(to).Append('\n');
+        }
+
+        Externals(text, model, path => familyOf.GetValueOrDefault(path));
+        Styles(text);
+        return new DiagramSource(
+            text.ToString(),
+            "There are " + shown.Count + " projects, so those sharing the first part of their name are drawn "
+            + "as one box. Arrows run towards what is used, numbered with the type-to-type links behind them. "
+            + "Shaded shapes are things outside the code. The diagrams that follow open up the largest applications.");
+    }
+
+    /// <summary>One project and everything it is built from, or <c>null</c> when it depends on nothing.</summary>
+    public static DiagramSource? Dependencies(CodeModel model, string projectPath, int maximum = MaximumProjects)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ProjectInfo? start = model.Project(projectPath);
+        if (start == null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<GroupEdge> edges = model.ProjectEdges(includeTests: false);
+        List<ProjectInfo> chosen = [start];
+        bool trimmed = false;
+        for (int next = 0; next < chosen.Count; next++)
+        {
+            ProjectInfo current = chosen[next];
+            foreach (ProjectInfo used in edges.Where(edge => edge.From == current.Path)
+                .OrderByDescending(edge => edge.Count)
+                .Select(edge => edge.To)
+                .Concat(current.ProjectReferences)
+                .Select(model.Project)
+                .OfType<ProjectInfo>())
+            {
+                if (used.IsTest || chosen.Contains(used))
+                {
+                    continue;
+                }
+
+                if (chosen.Count >= maximum)
+                {
+                    trimmed = true;
+                    break;
+                }
+
+                chosen.Add(used);
+            }
+        }
+
+        if (chosen.Count < 2)
+        {
+            return null;
+        }
+
+        DiagramSource drawn = Projects(model, chosen.OrderBy(project => project.Path, StringComparer.Ordinal).ToList(), false);
+        return drawn with
+        {
+            Caption = start.Name + " and what it is built from. " + drawn.Caption
+                + (trimmed ? " Only the " + maximum + " most used are shown." : ""),
+        };
+    }
+
+    private static DiagramSource Projects(CodeModel model, List<ProjectInfo> shown, bool includeTests)
+    {
         Dictionary<string, string> ids = shown
             .Select((project, index) => (project.Path, Id: "p" + index))
             .ToDictionary(pair => pair.Path, pair => pair.Id, StringComparer.OrdinalIgnoreCase);
@@ -97,14 +221,27 @@ public static class Mermaid
             }
         }
 
-        List<(string Project, string Kind)> reaches = model.Methods
-            .Where(method => ids.ContainsKey(method.Project))
+        Externals(text, model, path => ids.GetValueOrDefault(path));
+        Styles(text);
+        return new DiagramSource(
+            text.ToString(),
+            "Arrows run from the project that uses to the project that is used; the number counts the "
+            + "type-to-type links behind each arrow. A dotted arrow is a declared reference with no link "
+            + "found. Thick borders are applications. Shaded shapes are things outside the code.");
+    }
+
+    /// <summary>Adds the databases, services and files each box reaches.</summary>
+    private static void Externals(StringBuilder text, CodeModel model, Func<string, string?> boxOf)
+    {
+        List<(string Box, string Kind)> reaches = model.Methods
             .SelectMany(method => method.Steps
                 .Where(step => step.External != null)
-                .Select(step => (method.Project, Kind: step.External!)))
+                .Select(step => (Box: boxOf(method.Project), Kind: step.External!)))
+            .Where(pair => pair.Box != null)
+            .Select(pair => (pair.Box!, pair.Kind))
             .Distinct()
             .OrderBy(pair => pair.Kind, StringComparer.Ordinal)
-            .ThenBy(pair => pair.Project, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Item1, StringComparer.Ordinal)
             .ToList();
         foreach (string kind in reaches.Select(pair => pair.Kind).Distinct())
         {
@@ -113,20 +250,17 @@ public static class Mermaid
                 .Append(":::external\n");
         }
 
-        foreach ((string project, string kind) in reaches)
+        foreach ((string box, string kind) in reaches)
         {
-            text.Append("  ").Append(ids[project]).Append(" --- x_").Append(kind).Append('\n');
+            text.Append("  ").Append(box).Append(" --- x_").Append(kind).Append('\n');
         }
+    }
 
+    private static void Styles(StringBuilder text)
+    {
         text.Append("  classDef app stroke-width:3px;\n")
             .Append("  classDef test stroke-dasharray:4 4;\n")
             .Append("  classDef external fill:#fff4d6,stroke:#9a6700,color:#3d2a00;\n");
-
-        return new DiagramSource(
-            text.ToString(),
-            "Arrows run from the project that uses to the project that is used; the number counts the "
-            + "type-to-type links behind each arrow. A dotted arrow is a declared reference with no link "
-            + "found. Thick borders are applications. Shaded shapes are things outside the code.");
     }
 
     /// <summary>How the namespaces of one project use each other.</summary>
@@ -242,7 +376,7 @@ public static class Mermaid
     }
 
     /// <summary>A class diagram of one type and the types it is most closely tied to.</summary>
-    public static DiagramSource? Classes(CodeModel model, string typeId, int maximum = 9, int members = 6)
+    public static DiagramSource? Classes(CodeModel model, string typeId, int maximum = 8, int members = 5)
     {
         ArgumentNullException.ThrowIfNull(model);
         ModelType? focus = model.Type(typeId);
@@ -266,7 +400,8 @@ public static class Mermaid
             .Select((id, index) => (id, Node: "c" + index))
             .ToDictionary(pair => pair.id, pair => pair.Node, StringComparer.Ordinal);
 
-        StringBuilder text = new("classDiagram\n");
+        // Left to right stacks the related types, which fits a page better than a long row of boxes.
+        StringBuilder text = new("classDiagram\n  direction LR\n");
         foreach (string id in chosen)
         {
             ModelType type = model.Type(id)!;
@@ -276,17 +411,12 @@ public static class Mermaid
                 text.Append("  <<").Append(type.Kind).Append(">> ").Append(ids[id]).Append('\n');
             }
 
-            // Members only on the focus and its nearest few, or the boxes swamp the relations.
-            if (id == typeId || chosen.IndexOf(id) < 4)
+            // Members only on the focus and its nearest two, or the boxes swamp the relations.
+            if (id == typeId || chosen.IndexOf(id) < 3)
             {
                 foreach (string member in type.Members.Take(members))
                 {
                     text.Append("  ").Append(ids[id]).Append(" : +").Append(Member(member)).Append('\n');
-                }
-
-                if (type.Members.Count > members)
-                {
-                    text.Append("  ").Append(ids[id]).Append(" : ...\n");
                 }
             }
         }
@@ -309,8 +439,9 @@ public static class Mermaid
 
         return new DiagramSource(
             text.ToString(),
-            focus.Name + " and the types closest to it. A hollow triangle points at a base class (solid "
-            + "line) or an interface (dashed line); a plain arrow points at something used.");
+            focus.Name + " and the types closest to it, with a few members of the nearest. A hollow triangle "
+            + "points at a base class (solid line) or an interface (dashed line); a plain arrow points at "
+            + "something used.");
     }
 
     private static List<string> Around(CodeModel model, string start, int depth, int maximum, out bool trimmed)
@@ -384,6 +515,19 @@ public static class Mermaid
             result = "tuple";
         }
 
+        // A long argument list pushes the diagram off the page; the name says enough.
+        const int Longest = 48;
+        int open = head.IndexOf('(', StringComparison.Ordinal);
+        if (open >= 0 && head.Length + result.Length > Longest)
+        {
+            head = head[..open] + "(...)";
+        }
+
+        if (head.Length + result.Length > Longest)
+        {
+            result = "";
+        }
+
         // Class diagrams write generics as ~T~ and treat braces, colons and semicolons as syntax.
         StringBuilder clean = new();
         foreach (char character in head + (result.Length > 0 ? " " + result : ""))
@@ -397,6 +541,8 @@ public static class Mermaid
         }
 
         string line = clean.ToString();
-        return line.Length <= 70 ? line : line[..67].Replace("~", "", StringComparison.Ordinal) + "...";
+        return line.Length <= Longest + 12
+            ? line
+            : line[..Longest].Replace("~", "", StringComparison.Ordinal) + "...";
     }
 }

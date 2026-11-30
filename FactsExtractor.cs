@@ -112,6 +112,10 @@ public static class FactsExtractor
         }
 
         FactsDocument result = new() { Tool = ImplMap.ToolId };
+        result.Projects.AddRange(session.GetCompilations()
+            .Select(pair => ProjectPath(root, pair.Project))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal));
         result.Types.AddRange(types.Values.OrderBy(type => type.Id, StringComparer.Ordinal));
         result.Methods.AddRange(methods.Values.OrderBy(method => method.Id, StringComparer.Ordinal));
         result.Warnings.AddRange(session.WorkspaceFailures

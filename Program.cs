@@ -792,6 +792,7 @@ public static class Program
             + session.LoadSeconds.ToString("F1") + " s; reading method bodies");
         FactsDocument facts = await FactsExtractor.ExtractAsync(session, root, scope).ConfigureAwait(false);
         facts.UntrackedFiles.AddRange(GitBlobs.UntrackedSources(root, scope));
+        facts.Config = options.Config == null ? null : InRepository(root, "--config", options.Config);
 
         if (mapPath != null)
         {

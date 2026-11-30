@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../DigitalJeeves.ArchieGraph.Docs/DigitalJeeves.ArchieGraph.Docs.csproj" />
+    <Compile Include="../DigitalJeeves.ArchieGraph.Tests/TestSupport/TempGitRepository.cs" Link="TestSupport/TempGitRepository.cs" />
   </ItemGroup>
 
 </Project>

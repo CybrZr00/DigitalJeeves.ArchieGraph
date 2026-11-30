@@ -5,4 +5,6 @@
     <Project Path="DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj" />
   </Folder>
   <Project Path="DigitalJeeves.ArchieGraph.csproj" />
+  <Project Path="DigitalJeeves.ArchieGraph.Docs/DigitalJeeves.ArchieGraph.Docs.csproj" />
+  <Project Path="DigitalJeeves.ArchieGraph.DocsStudio/DigitalJeeves.ArchieGraph.DocsStudio.csproj" />
 </Solution>

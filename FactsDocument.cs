@@ -76,6 +76,7 @@ public static class Facts
         }
 
         // A hand-edited file can carry explicit nulls; readers should never have to check for them.
+        document.Projects ??= new();
         document.Types ??= new();
         document.Methods ??= new();
         document.Warnings ??= new();
@@ -103,6 +104,12 @@ public sealed class FactsDocument
 
     /// <summary>The tool and extraction version that wrote the document.</summary>
     public string Tool { get; set; } = "";
+
+    /// <summary>The repository-relative configuration file the scan was given, if any.</summary>
+    public string? Config { get; set; }
+
+    /// <summary>The repository-relative project files that were loaded, ordinal.</summary>
+    public List<string> Projects { get; set; } = new();
 
     /// <summary>The declared types, ordinal by id.</summary>
     public List<FactsType> Types { get; set; } = new();
@@ -395,6 +402,7 @@ public static partial class DocComments
     [GeneratedRegex("\\s+")]
     private static partial Regex Whitespace();
 
-    [GeneratedRegex(" ([.,;:)])")]
+    // Only punctuation that ends a word: the space before ".bak" has to stay.
+    [GeneratedRegex(" ([.,;:)])(?= |$)")]
     private static partial Regex SpaceBeforePunctuation();
 }

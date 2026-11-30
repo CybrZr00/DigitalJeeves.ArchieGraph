@@ -44,6 +44,21 @@ public sealed class DocumentTests
         Assert.All(items, item => Assert.Equal(DraftStatus.Suggested, item.Status));
     }
 
+    [Theory]
+    [InlineData("OrdersController.BarcodesByStockId", "GET /api/barcodes", "The system shall return barcodes by stock id.")]
+    [InlineData("OrdersController.BarcodeBatch", "POST /api/barcodes", "The system shall accept barcode batch.")]
+    [InlineData("ContactController.GetAll", "GET /api/contact", "The system shall let a caller get all contacts.")]
+    [InlineData("ContactController.SyncCustomersAsync", "GET /api/contact/sync", "The system shall let a caller sync customers.")]
+    public void Requirements_ReadAsSentencesWithoutDocumentationComments(string name, string route, string text)
+    {
+        RepositorySnapshot scan = ShopScan.Build();
+        FactsMethod method = scan.Facts.Methods.Single(candidate => candidate.Id == ShopScan.Create);
+        method.Name = name;
+        method.Route = route;
+
+        Assert.Contains(Section(Compose(scan: scan), "requirements").Items, item => item.Text == text);
+    }
+
     [Fact]
     public void Assumptions_SayWhatTheyWereInferredFrom()
     {
@@ -58,11 +73,21 @@ public sealed class DocumentTests
     [Theory]
     [InlineData("Shop.Tests.X.An_order_with_no_lines_is_refused", "An order with no lines is refused.")]
     [InlineData("Shop.Tests.X.Emit_OnAnEmptyRepository_RefusesToWrite", "Emit, on an empty repository, refuses to write.")]
+    [InlineData("Shop.Tests.X.Contact_GetMe_ByEmail_Propagates", "Contact, get me, by email, propagates.")]
     [InlineData("Shop.Tests.X.Save_Works", null)]
     [InlineData("Shop.Tests.X.TestSave", null)]
     public void Sentence_RewritesOnlyNamesThatSaySomething(string name, string? sentence)
     {
         Assert.Equal(sentence, Drafts.Sentence(name));
+    }
+
+    [Theory]
+    [InlineData("Saves the order. Then it logs.", "Saves the order.")]
+    [InlineData("Watches the queue for new work so nothing waits: it polls every minute and also wakes early when told to.", "Watches the queue for new work so nothing waits.")]
+    [InlineData("one two three four five six seven eight nine ten eleven twelve thirteen", "one two three four five six seven eight ...")]
+    public void Gist_KeepsADraftedStatementShort(string summary, string gist)
+    {
+        Assert.Equal(gist, Drafts.Gist(summary, summary.StartsWith("one", StringComparison.Ordinal) ? 40 : 60));
     }
 
     [Theory]

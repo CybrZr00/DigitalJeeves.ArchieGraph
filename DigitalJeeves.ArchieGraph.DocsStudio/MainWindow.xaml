@@ -1,0 +1,231 @@
+<Window x:Class="DigitalJeeves.ArchieGraph.DocsStudio.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:docs="clr-namespace:DigitalJeeves.ArchieGraph.Docs;assembly=DigitalJeeves.ArchieGraph.Docs"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Docs Studio" Width="1500" Height="900" MinWidth="1000" MinHeight="600">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Padding="10,8" BorderBrush="#D9DDE5" BorderThickness="0,0,0,1">
+            <DockPanel>
+                <Button DockPanel.Dock="Left" Content="_Open repository..." Command="{Binding BrowseCommand}" Margin="0" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <TextBlock Text="Configuration" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <ComboBox Width="200" ItemsSource="{Binding Configs}" SelectedItem="{Binding SelectedConfig}"
+                              AutomationProperties.Name="Configuration" />
+                    <Button Content="_Scan" Command="{Binding ScanCommand}"
+                            ToolTip="Read the code again. Your writing is kept." />
+                    <Button Content="Cancel" Command="{Binding CancelCommand}" />
+                </StackPanel>
+                <TextBox Text="{Binding Root, Mode=OneWay}" IsReadOnly="True" Margin="8,0,16,0"
+                         VerticalContentAlignment="Center" AutomationProperties.Name="Repository folder" />
+            </DockPanel>
+        </Border>
+
+        <Border DockPanel.Dock="Bottom" Padding="10,8" BorderBrush="#D9DDE5" BorderThickness="0,1,0,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Content="Next to do" Command="{Binding NextCommand}"
+                            ToolTip="Go to the next section with something to review or answer" />
+                    <Button Content="Export _HTML..." Command="{Binding ExportHtmlCommand}" />
+                    <Button Content="Export _PDF..." Command="{Binding ExportPdfCommand}" />
+                    <Button Content="Export _Markdown..." Command="{Binding ExportMarkdownCommand}" />
+                </StackPanel>
+                <ProgressBar DockPanel.Dock="Left" Width="90" Height="12" Margin="0,0,10,0" IsIndeterminate="True"
+                             Visibility="{Binding Busy, Converter={StaticResource Visible}}" />
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Status}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Status}" />
+                    <TextBlock Text="{Binding Progress}" Style="{StaticResource Quiet}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="250" MinWidth="180" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="440" MinWidth="300" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" MinWidth="300" />
+            </Grid.ColumnDefinitions>
+
+            <ListBox Grid.Column="0" ItemsSource="{Binding Sections}" SelectedItem="{Binding SelectedSection}"
+                     BorderThickness="0" HorizontalContentAlignment="Stretch"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Sections">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <DockPanel Margin="2,4">
+                            <CheckBox DockPanel.Dock="Left" IsChecked="{Binding Included}" VerticalAlignment="Top"
+                                      Margin="0,1,8,0" ToolTip="Include this section in the export" />
+                            <StackPanel>
+                                <TextBlock Text="{Binding Title}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding Badge}" Style="{StaticResource Quiet}" />
+                            </StackPanel>
+                        </DockPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#EEF0F4" />
+
+            <TabControl Grid.Column="2" SelectedIndex="{Binding Tab}">
+                <TabItem Header="Write">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" x:Name="WriteScroll">
+                        <StackPanel DataContext="{Binding SelectedSection}" Margin="12,4,12,24">
+                            <TextBlock Text="{Binding Title}" FontSize="19" Margin="0,6,0,0" TextWrapping="Wrap" />
+
+                            <TextBlock Text="Your own text" Style="{StaticResource Heading}" />
+                            <TextBox Text="{Binding Notes, UpdateSourceTrigger=PropertyChanged}" MinHeight="80" MaxHeight="260"
+                                     Style="{StaticResource Writing}" AutomationProperties.Name="Your own text" />
+
+                            <ItemsControl ItemsSource="{Binding Prompts}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Question}" Style="{StaticResource Heading}" />
+                                            <TextBox Text="{Binding Answer, UpdateSourceTrigger=PropertyChanged}" MinHeight="44" MaxHeight="200"
+                                                     Style="{StaticResource Writing}" AutomationProperties.Name="{Binding Question}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel Visibility="{Binding HasStatements, Converter={StaticResource Visible}, FallbackValue=Collapsed}">
+                                <DockPanel Margin="0,18,0,4">
+                                    <Button DockPanel.Dock="Right" Content="Keep all the rest"
+                                            Command="{Binding DataContext.KeepAllCommand, RelativeSource={RelativeSource AncestorType=Window}}" />
+                                    <TextBlock Text="Statements" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <ItemsControl ItemsSource="{Binding Items}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border BorderThickness="3,0,0,0" Padding="8,2,0,4" Margin="0,6">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="BorderBrush" Value="#D8B25A" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Status}" Value="{x:Static docs:DraftStatus.Confirmed}">
+                                                                <Setter Property="BorderBrush" Value="#3A7D44" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding Status}" Value="{x:Static docs:DraftStatus.Rejected}">
+                                                                <Setter Property="BorderBrush" Value="#B0B4BC" />
+                                                                <Setter Property="Opacity" Value="0.55" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <StackPanel>
+                                                    <TextBox Text="{Binding Text, UpdateSourceTrigger=LostFocus}"
+                                                             Style="{StaticResource Writing}" AutomationProperties.Name="Statement" />
+                                                    <TextBlock Text="{Binding Evidence}" Style="{StaticResource Quiet}" Margin="0,2" />
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Button Content="Keep" Margin="0" Click="Keep_Click" />
+                                                        <Button Content="Drop" Click="Drop_Click" />
+                                                        <TextBlock Text="{Binding State}" Style="{StaticResource Quiet}"
+                                                                   VerticalAlignment="Center" Margin="10,0,0,0" />
+                                                    </StackPanel>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <DockPanel Margin="0,10,0,0" Visibility="{Binding CanAdd, Converter={StaticResource Visible}}">
+                                    <Button DockPanel.Dock="Right" Content="Add"
+                                            Command="{Binding DataContext.AddItemCommand, RelativeSource={RelativeSource AncestorType=Window}}" />
+                                    <TextBox Text="{Binding NewItem, UpdateSourceTrigger=PropertyChanged}"
+                                             VerticalContentAlignment="Center" AutomationProperties.Name="New statement" />
+                                </DockPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <TabItem Header="Graph">
+                    <DockPanel Margin="10">
+                        <StackPanel DockPanel.Dock="Top">
+                            <TextBlock Text="Find a type" Style="{StaticResource Heading}" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding TypeFilter, UpdateSourceTrigger=PropertyChanged, Delay=200}"
+                                     AutomationProperties.Name="Find a type" />
+                            <CheckBox Content="Show two steps out" IsChecked="{Binding TwoSteps}" />
+                            <WrapPanel Margin="0,4">
+                                <Button Content="All projects" Command="{Binding OverviewCommand}" Margin="0,0,4,4" />
+                                <Button Content="Class diagram" Command="{Binding ClassDiagramCommand}" Margin="0,0,4,4" />
+                                <Button Content="Add class diagram to document" Command="{Binding AddClassDiagramCommand}" Margin="0,0,4,4" />
+                            </WrapPanel>
+                        </StackPanel>
+                        <ListBox ItemsSource="{Binding Types}" SelectedItem="{Binding SelectedType}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Types">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="2">
+                                        <TextBlock Text="{Binding Name}" />
+                                        <TextBlock Text="{Binding Detail}" Style="{StaticResource Quiet}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+                </TabItem>
+
+                <TabItem Header="Flows">
+                    <DockPanel Margin="10">
+                        <StackPanel DockPanel.Dock="Top">
+                            <TextBlock Text="Tick the flows to include. Select one to preview it." Style="{StaticResource Quiet}" />
+                            <TextBox Text="{Binding FlowFilter, UpdateSourceTrigger=PropertyChanged, Delay=200}" Margin="0,6"
+                                     AutomationProperties.Name="Find a flow" />
+                            <Button Content="Choose for me" Command="{Binding AutomaticFlowsCommand}"
+                                    HorizontalAlignment="Left" Margin="0,0,0,6" />
+                        </StackPanel>
+                        <ListBox ItemsSource="{Binding FlowList}" SelectedItem="{Binding SelectedFlow}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Flows">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel Margin="2">
+                                        <CheckBox DockPanel.Dock="Left" IsChecked="{Binding Included}" VerticalAlignment="Top" Margin="0,1,8,0" />
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Title}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{Binding Kind}" Style="{StaticResource Quiet}" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+                </TabItem>
+
+                <TabItem Header="Settings">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <StackPanel Margin="12,4,12,12">
+                            <TextBlock Text="Document title" Style="{StaticResource Heading}" />
+                            <TextBox Text="{Binding Title, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Document title" />
+                            <TextBlock Text="Author" Style="{StaticResource Heading}" />
+                            <TextBox Text="{Binding Author, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Author" />
+                            <TextBlock Text="Export" Style="{StaticResource Heading}" />
+                            <CheckBox Content="Include suggestions I haven't reviewed, marked as draft" IsChecked="{Binding IncludeSuggestions}" />
+                            <CheckBox Content="Include unanswered questions as things still to write" IsChecked="{Binding IncludeOpenQuestions}" />
+                            <CheckBox Content="Show test projects in the overview and architecture" IsChecked="{Binding IncludeTestProjects}" />
+                            <TextBlock Text="Projects in the document" Style="{StaticResource Heading}" />
+                            <ItemsControl ItemsSource="{Binding Projects}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <CheckBox Content="{Binding Name}" IsChecked="{Binding Included}" ToolTip="{Binding Path}" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+
+                <TabItem Header="Log">
+                    <TextBox x:Name="LogBox" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5" BorderThickness="0"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             AutomationProperties.Name="Log" />
+                </TabItem>
+            </TabControl>
+            <GridSplitter Grid.Column="3" Width="5" HorizontalAlignment="Stretch" Background="#EEF0F4" />
+
+            <DockPanel Grid.Column="4">
+                <CheckBox DockPanel.Dock="Top" Content="Preview the whole document" Margin="10,6" IsChecked="{Binding WholeDocument}" />
+                <wv2:WebView2 x:Name="Browser" AutomationProperties.Name="Preview" />
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>

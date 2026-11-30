@@ -32,7 +32,7 @@ public static partial class Drafts
                 return new Suggestion(
                     "req:background:" + method.Id,
                     "The system shall run " + Words(TypeName(method)) + " in the background"
-                    + (summary == null ? "" : ": " + LowerFirst(summary.TrimEnd('.'))) + ".",
+                    + (summary == null ? "" : ": " + LowerFirst(Gist(summary).TrimEnd('.'))) + ".",
                     "Background service " + TypeName(method));
             })
             .ToList();
@@ -78,10 +78,7 @@ public static partial class Drafts
             }
         }
 
-        List<string> frameworks = projects.SelectMany(project => project.Frameworks)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(framework => framework, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        List<string> frameworks = Frameworks(projects);
         if (frameworks.Count > 0)
         {
             Add("runtime", "The target machines provide the runtime for " + string.Join(", ", frameworks) + ".",
@@ -162,11 +159,23 @@ public static partial class Drafts
             .OrderBy(type => type.Name, StringComparer.OrdinalIgnoreCase)
             .Select(type => new Suggestion(
                 "term:" + type.Id,
-                Capitalise(Words(type.Name)) + ": " + (type.Summary ?? "(add a definition)"),
+                Capitalise(Words(type.Name)) + ": " + (type.Summary == null ? "(add a definition)" : Gist(type.Summary)),
                 tables.Contains(type.Name)
                     ? "Stored in a database table; type " + type.Name
                     : "Used by " + model.SourceFanIn(type.Id) + " types"))
             .ToList();
+    }
+
+    /// <summary>The target frameworks of some projects, newest first.</summary>
+    public static List<string> Frameworks(IEnumerable<ProjectInfo> projects)
+    {
+        ArgumentNullException.ThrowIfNull(projects);
+        List<string> found = projects.SelectMany(project => project.Frameworks)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        found.Sort((left, right) => TargetFrameworkName.Compare(right, left));
+        return found;
     }
 
     /// <summary>Splits an identifier into words: <c>GetOrderByID</c> becomes <c>get order by ID</c>.</summary>
@@ -187,7 +196,10 @@ public static partial class Drafts
         ArgumentNullException.ThrowIfNull(testName);
         string method = testName[(testName.LastIndexOf('.') + 1)..];
         string[] parts = method.Split('_', StringSplitOptions.RemoveEmptyEntries);
-        string words = parts.Length >= 4
+        // "An_order_is_refused" is a sentence already. "Save_NullOrder_Throws" is parts to be split up.
+        bool sentence = parts.Length >= 4
+            && parts.Count(part => part.Skip(1).Any(char.IsUpper) && part.Any(char.IsLower)) * 4 <= parts.Length;
+        string words = sentence
             ? string.Join(' ', parts)
             : string.Join(parts.Length > 1 ? ", " : " ", parts.Select(Words));
         if (words.Split(' ').Length < 5)
@@ -198,12 +210,38 @@ public static partial class Drafts
         return Capitalise(words) + ".";
     }
 
+    /// <summary>
+    /// The first sentence of a documentation summary, cut at a word when it runs long, so that a
+    /// drafted statement stays a statement.
+    /// </summary>
+    public static string Gist(string summary, int maximum = 180)
+    {
+        ArgumentNullException.ThrowIfNull(summary);
+        int end = summary.IndexOf(". ", StringComparison.Ordinal);
+        string first = end < 0 ? summary : summary[..(end + 1)];
+
+        // A colon usually introduces the detail; keep what leads up to it if that already says something.
+        int colon = first.IndexOf(": ", StringComparison.Ordinal);
+        if (first.Length > maximum && colon > 30 && colon < maximum)
+        {
+            return first[..colon] + ".";
+        }
+
+        if (first.Length <= maximum)
+        {
+            return first;
+        }
+
+        int space = first.LastIndexOf(' ', maximum);
+        return first[..(space > 0 ? space : maximum)].TrimEnd(',', ';', ':', ' ') + " ...";
+    }
+
     private static string Action(FactsMethod method)
     {
         if (!string.IsNullOrWhiteSpace(method.Summary))
         {
             // "Creates an order." reads as "The system shall create an order."
-            string summary = LowerFirst(method.Summary.Split(". ")[0].TrimEnd('.'));
+            string summary = LowerFirst(Gist(method.Summary).TrimEnd('.'));
             int space = summary.IndexOf(' ', StringComparison.Ordinal);
             string verb = space < 0 ? summary : summary[..space];
             if (verb.Length > 3 && verb.EndsWith('s') && !verb.EndsWith("ss", StringComparison.Ordinal))
@@ -218,14 +256,13 @@ public static partial class Drafts
             return "support the following: " + summary;
         }
 
-        string name = method.Name.StartsWith("GET ", StringComparison.Ordinal) || method.Name.Contains(' ')
-            ? method.Name
-            : method.Name[(method.Name.LastIndexOf('.') + 1)..];
-        if (name.Contains(' '))
+        // A route handled by a lambda has no method name to go on.
+        if (method.Name.Contains(' '))
         {
-            return "answer " + name + " requests";
+            return "answer " + method.Name + " requests";
         }
 
+        string name = method.Name[(method.Name.LastIndexOf('.') + 1)..];
         if (name.EndsWith("Async", StringComparison.Ordinal))
         {
             name = name[..^"Async".Length];
@@ -234,8 +271,44 @@ public static partial class Drafts
         string subject = Words(TypeName(method).Replace("Controller", "", StringComparison.Ordinal)
             .Replace("Model", "", StringComparison.Ordinal));
         string action = Words(name.StartsWith("On", StringComparison.Ordinal) && method.Entry == "page" ? name[2..] : name);
-        return action.Contains(' ') ? "let a caller " + action : "let a caller " + action + " " + subject;
+        string[] words = action.Split(' ');
+        if (!Verbs.Contains(words[0]))
+        {
+            // "BarcodesByStockId" names what comes back, so the HTTP verb supplies the action.
+            string verb = (method.Route ?? "").Split(' ')[0] switch
+            {
+                "POST" => "accept",
+                "PUT" or "PATCH" => "update",
+                "DELETE" => "delete",
+                _ => "return",
+            };
+            return verb + " " + action;
+        }
+
+        // "Create" and "GetAll" need the controller's name to say what they act on.
+        if (words.Length == 1)
+        {
+            return "let a caller " + action + " " + subject;
+        }
+
+        return words[^1] == "all"
+            ? "let a caller " + action + " " + (subject.EndsWith('s') ? subject : subject + "s")
+            : "let a caller " + action;
     }
+
+    private static readonly HashSet<string> Verbs = new(StringComparer.Ordinal)
+    {
+        "accept", "add", "apply", "approve", "archive", "arm", "assign", "authenticate", "build", "calculate",
+        "cancel", "change", "check", "clear", "close", "complete", "confirm", "convert", "copy", "count", "create",
+        "delete", "disable", "discard", "download", "edit", "enable", "execute", "export", "fetch", "find",
+        "generate", "get", "import", "list", "load", "log", "login", "logout", "mark", "merge", "move", "notify",
+        "open", "patch", "post", "preview", "process", "provision", "publish", "purge", "push", "put", "query",
+        "queue", "read", "rebuild", "receive", "refresh", "register", "reject", "release", "reload", "remove",
+        "rename", "repair", "report", "request", "reset", "resolve", "restart", "restore", "resume", "retry",
+        "return", "revert", "revoke", "run", "save", "schedule", "search", "send", "set", "sign", "start",
+        "stop", "submit", "sync", "test", "toggle", "trigger", "unlock", "update", "upgrade", "upload",
+        "validate", "verify", "view", "write",
+    };
 
     private static string TypeName(FactsMethod method)
     {

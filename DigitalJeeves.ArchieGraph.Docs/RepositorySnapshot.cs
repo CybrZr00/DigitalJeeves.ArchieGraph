@@ -29,12 +29,14 @@ public sealed record RepositorySnapshot(
         return File.Exists(Resolve(root, MapPath)) && File.Exists(Resolve(root, FactsPath));
     }
 
-    /// <summary>Reads the last scan of a repository.</summary>
+    /// <summary>
+    /// Reads the last scan of a repository, covering the projects that scan loaded under the
+    /// configuration it was given.
+    /// </summary>
     /// <param name="root">The repository root.</param>
-    /// <param name="configPath">A repository-relative configuration file, or <c>null</c> for the default.</param>
     /// <exception cref="InvalidOperationException">The repository has not been scanned.</exception>
     /// <exception cref="InvalidDataException">The scan or the configuration cannot be read.</exception>
-    public static RepositorySnapshot Load(string root, string? configPath = null)
+    public static RepositorySnapshot Load(string root)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         if (!HasScan(root))
@@ -42,11 +44,22 @@ public sealed record RepositorySnapshot(
             throw new InvalidOperationException("this repository has not been scanned yet");
         }
 
-        SourceScope scope = SourceScope.Load(root, configPath);
-        DiscoveryResult discovery = ProjectDiscovery.Discover(root, scope);
         ImplMapDocument map = ImplMap.Deserialize(File.ReadAllText(Resolve(root, MapPath)));
         // Qualified because the record has a property of the same name.
         FactsDocument facts = DigitalJeeves.ArchieGraph.Facts.Deserialize(File.ReadAllText(Resolve(root, FactsPath)));
+
+        // A configuration that has since been removed no longer narrows anything.
+        string? config = facts.Config != null && File.Exists(Resolve(root, facts.Config)) ? facts.Config : null;
+        SourceScope scope = SourceScope.Load(root, config);
+        DiscoveryResult discovery = ProjectDiscovery.Discover(root, scope);
+        List<DiscoveredProject> scanned = facts.Projects.Count == 0
+            ? discovery.Projects.ToList()
+            : facts.Projects
+                .Where(path => File.Exists(Resolve(root, path)))
+                .Select(path => discovery.Projects.FirstOrDefault(project =>
+                        string.Equals(project.RelativePath, path, StringComparison.OrdinalIgnoreCase))
+                    ?? ProjectDiscovery.Classify(root, path, scope))
+                .ToList();
 
         GitProcessResult head = GitProcess.Run(root, "rev-parse", "--short", "HEAD");
         string name = discovery.Solutions.Count == 1
@@ -59,7 +72,7 @@ public sealed record RepositorySnapshot(
             head.ExitCode == 0 ? head.Output.Trim() : "",
             map,
             facts,
-            ProjectCatalog.Read(root, discovery.Projects),
+            ProjectCatalog.Read(root, scanned),
             ManifestCheck.Compare(map, GitBlobs.WorkingTree(root, scope), null, scope).Count);
     }
 

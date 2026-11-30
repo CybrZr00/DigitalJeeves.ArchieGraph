@@ -1,3 +1,5 @@
+using DigitalJeeves.ArchieGraph.Tests.TestSupport;
+
 namespace DigitalJeeves.ArchieGraph.Docs.Tests;
 
 public sealed class InputTests : IDisposable
@@ -51,6 +53,7 @@ public sealed class InputTests : IDisposable
     [InlineData("/// <summary>Creates an <see cref=\"T:Shop.Order\"/>.</summary>", "Creates an Order.")]
     [InlineData("  /// <summary>\n  /// Saves <paramref name=\"id\"/>,\n  /// then logs.\n  /// </summary>\n  /// <returns>x</returns>", "Saves id, then logs.")]
     [InlineData("/// <summary>A &lt;b&gt; <c>tag</c></summary>", "A <b> tag")]
+    [InlineData("/// <summary>Lists the <c>.bak</c> files (see <see cref=\"Backups\"/>) .</summary>", "Lists the .bak files (see Backups).")]
     [InlineData("// <summary>An ordinary comment.</summary>", null)]
     [InlineData("/// <summary></summary>", null)]
     public void Summary_ReadsDocumentationComments(string trivia, string? summary)
@@ -138,6 +141,39 @@ public sealed class InputTests : IDisposable
             : new ToolRunner("sleep", "30");
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sleeper.RunAsync(_root, [], cancel: cancel.Token));
+    }
+
+    [Fact]
+    [Trait("Category", "RequiresGit")]
+    public void Snapshot_CoversWhatTheScanLoadedUnderItsConfiguration()
+    {
+        using TempGitRepository repo = new();
+        repo.Write(".gitignore", ".codegraph/\n");
+        repo.Write("A/A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        repo.Write("B/B.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        repo.Write("B/B.cs", "class B { }");
+        repo.Write("only-a.json", "{ \"include\": [\"A/**\"], \"exclude\": [\"B/\"] }");
+        repo.Add();
+        repo.Commit("start");
+        SourceScope scope = SourceScope.Load(repo.Root, "only-a.json");
+        ImplMapDocument map = new();
+        foreach ((string path, string oid) in GitBlobs.WorkingTree(repo.Root, scope))
+        {
+            map.Sources[path] = oid;
+        }
+
+        repo.Write(".codegraph/map.json", ImplMap.Serialize(map));
+        repo.Write(".codegraph/facts.json", Facts.Serialize(new FactsDocument
+        {
+            Config = "only-a.json",
+            Projects = ["A/A.csproj"],
+        }));
+
+        RepositorySnapshot snapshot = RepositorySnapshot.Load(repo.Root);
+
+        Assert.Equal("A/A.csproj", Assert.Single(snapshot.Projects).Path);
+        Assert.Equal(0, snapshot.ChangedFiles);
+        Assert.NotEmpty(snapshot.Commit);
     }
 
     [Fact]

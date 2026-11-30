@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 
@@ -141,7 +142,8 @@ public static class HtmlExporter
         IReadOnlyList<DraftItem> items = Shown(document, section);
         if (items.Count > 0)
         {
-            page.Append("<table class=\"statements\">\n<thead><tr><th>#</th><th>Statement</th><th>Basis</th></tr></thead>\n<tbody>\n");
+            page.Append("<table class=\"statements\">\n<colgroup><col style=\"width:6%\"><col style=\"width:62%\"><col style=\"width:32%\"></colgroup>\n")
+                .Append("<thead><tr><th>#</th><th>Statement</th><th>Basis</th></tr></thead>\n<tbody>\n");
             for (int index = 0; index < items.Count; index++)
             {
                 DraftItem item = items[index];
@@ -205,7 +207,13 @@ public static class HtmlExporter
                 break;
 
             case TableBlock table:
-                page.Append("<div class=\"scroll\"><table>\n<thead><tr>");
+                page.Append("<div class=\"scroll\"><table>\n<colgroup>");
+                foreach (double width in ColumnWidths(table))
+                {
+                    page.Append("<col style=\"width:").Append(width.ToString("0.#", CultureInfo.InvariantCulture)).Append("%\">");
+                }
+
+                page.Append("</colgroup>\n<thead><tr>");
                 foreach (string header in table.Headers)
                 {
                     page.Append("<th>").Append(Text(header)).Append("</th>");
@@ -240,6 +248,30 @@ public static class HtmlExporter
                 page.Append("<figcaption>").Append(Text(diagram.Diagram.Caption)).Append("</figcaption>\n</figure>\n");
                 break;
         }
+    }
+
+    /// <summary>
+    /// Column widths in percent, in proportion to what each column typically holds. Fixed widths keep
+    /// a table of long names and paths inside the printed page.
+    /// </summary>
+    private static IEnumerable<double> ColumnWidths(TableBlock table)
+    {
+        List<double> weights = table.Headers.Select((header, column) =>
+        {
+            double typical = table.Rows.Count == 0
+                ? 0
+                : table.Rows.Average(row => column < row.Count ? Math.Min(row[column].Length, 80) : 0);
+
+            // Never so narrow that the heading, or a short word such as "Background", has to break.
+            int word = table.Rows
+                .SelectMany(row => column < row.Count ? row[column].Split(' ') : [])
+                .Select(part => part.Length)
+                .DefaultIfEmpty(0)
+                .Max();
+            return Math.Clamp(typical, Math.Max(header.Length + 3, Math.Min(word, 12) + 2), 55);
+        }).ToList();
+        double total = weights.Sum();
+        return weights.Select(weight => 100 * weight / total);
     }
 
     private static void Paragraphs(StringBuilder page, string text, string style)
@@ -311,7 +343,7 @@ public static class HtmlExporter
           mermaid.initialize({
             startOnLoad: false, securityLevel: 'strict', theme: 'neutral',
             maxTextSize: 200000, maxEdges: 2000,
-            flowchart: { useMaxWidth: true }, sequence: { useMaxWidth: true, wrap: false }
+            flowchart: { useMaxWidth: true, wrappingWidth: 280 }, sequence: { useMaxWidth: true, wrap: false }
           });
           var figures = document.querySelectorAll('figure[data-diagram]');
           var number = 0;
@@ -358,11 +390,9 @@ public static class HtmlExporter
         h3.question { color: var(--muted); font-weight: 600; font-size: 14px; }
         .basis, .evidence, figcaption { color: var(--muted); font-size: 13px; }
         .scroll { overflow-x: auto; }
-        table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; font-size: 14px; }
+        table { border-collapse: collapse; table-layout: fixed; width: 100%; margin: 8px 0 16px; font-size: 14px; }
         th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-        th { background: #eef2f6; }
-        table.statements td:first-child { width: 42px; }
-        table.statements td.evidence { width: 32%; }
+        th { background: #eef2f6; overflow-wrap: break-word; }
         .draft { font-size: 11px; text-transform: uppercase; color: #7a5200; background: #fff1cc; border-radius: 3px; padding: 1px 5px; }
         aside { border-radius: 6px; padding: 10px 14px; margin: 12px 0; }
         aside.warning { background: #fdecea; border: 1px solid #f1b5ae; }
@@ -382,6 +412,8 @@ public static class HtmlExporter
           section:first-of-type h2 { break-before: auto; }
           h2, h3 { break-after: avoid; }
           figure, tr, aside { break-inside: avoid; }
+          table { font-size: 9pt; }
+          th, td { padding: 3px 5px; }
           .scroll, .drawing { overflow: visible; }
           .drawing svg { max-height: 240mm; }
           * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }

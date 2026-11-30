@@ -131,10 +131,7 @@ public static class Composer
             .GroupBy(project => project.Kind)
             .OrderBy(group => group.Key, StringComparer.Ordinal)
             .Select(group => Count(group.Count(), group.Key)));
-        List<string> frameworks = source.SelectMany(project => project.Frameworks)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(framework => framework, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        List<string> frameworks = Drafts.Frameworks(source);
         parts.Add(model.Snapshot.Name + " is made of "
             + (applications.Length > 0 ? applications : "libraries only")
             + (frameworks.Count > 0 ? ", targeting " + string.Join(", ", frameworks.Take(4)) : "") + ".");
@@ -214,6 +211,24 @@ public static class Composer
             new DiagramBlock("architecture-projects", Mermaid.ProjectOverview(model, includeTests)),
         ];
 
+        // A grouped overview hides the detail, so open up the largest applications.
+        if (model.Projects.Count(project => includeTests || !project.IsTest) > Mermaid.MaximumProjects)
+        {
+            foreach (ProjectInfo application in model.Projects
+                .Where(project => !project.IsTest && project.Kind != "library")
+                .OrderByDescending(project => model.Types.Count(type => type.Project == project.Path))
+                .ThenBy(project => project.Path, StringComparer.Ordinal)
+                .Take(3))
+            {
+                DiagramSource? dependencies = Mermaid.Dependencies(model, application.Path);
+                if (dependencies != null)
+                {
+                    blocks.Add(new SubHeading("What " + application.Name + " is built from"));
+                    blocks.Add(new DiagramBlock("depends-" + Slug(application.Path), dependencies));
+                }
+            }
+        }
+
         foreach (ProjectInfo project in model.Projects
             .Where(project => !project.IsTest)
             .OrderByDescending(project => model.Types.Count(type => type.Project == project.Path))
@@ -246,7 +261,7 @@ public static class Composer
                 KindName(method.Entry!),
                 method.Route ?? method.Name,
                 method.Name,
-                method.Summary ?? "",
+                method.Summary == null ? "" : Drafts.Gist(method.Summary),
                 method.File + ":" + method.Line,
             })
             .ToList();
@@ -271,33 +286,38 @@ public static class Composer
                 : "No flows are selected.")];
         }
 
+        return flows.SelectMany(flow => OneFlow(model, flow)).ToList();
+    }
+
+    /// <summary>
+    /// One flow as it appears in the document: a data-flow picture when data leaves the code, the
+    /// sequence, then the steps in words.
+    /// </summary>
+    public static IReadOnlyList<Block> OneFlow(CodeModel model, Flow flow)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(flow);
         Dictionary<string, string> names = model.Projects.ToDictionary(
             candidate => candidate.Path, candidate => candidate.Name, StringComparer.OrdinalIgnoreCase);
-        List<Block> blocks = new();
-        for (int index = 0; index < flows.Count; index++)
+        string id = "flow-" + Slug(flow.EntryId);
+        List<Block> blocks = [new SubHeading(flow.Title)];
+        if (flow.Summary != null)
         {
-            Flow flow = flows[index];
-            string id = "flow-" + Slug(flow.EntryId);
-            blocks.Add(new SubHeading(flow.Title));
-            if (flow.Summary != null)
-            {
-                blocks.Add(new Paragraph(flow.Summary));
-            }
-
-            if (flow.Externals > 0)
-            {
-                blocks.Add(new DiagramBlock(id + "-data", Flows.DataFlow(flow, names)));
-            }
-
-            IReadOnlyList<DiagramSource> sequence = Flows.Sequence(flow);
-            for (int part = 0; part < sequence.Count; part++)
-            {
-                blocks.Add(new DiagramBlock(id + "-sequence-" + (part + 1), sequence[part]));
-            }
-
-            blocks.Add(new ListBlock(Flows.Describe(flow), Numbered: true));
+            blocks.Add(new Paragraph(flow.Summary));
         }
 
+        if (flow.Externals > 0)
+        {
+            blocks.Add(new DiagramBlock(id + "-data", Flows.DataFlow(flow, names)));
+        }
+
+        IReadOnlyList<DiagramSource> sequence = Flows.Sequence(flow);
+        for (int part = 0; part < sequence.Count; part++)
+        {
+            blocks.Add(new DiagramBlock(id + "-sequence-" + (part + 1), sequence[part]));
+        }
+
+        blocks.Add(new ListBlock(Flows.Describe(flow), Numbered: true));
         return blocks;
     }
 

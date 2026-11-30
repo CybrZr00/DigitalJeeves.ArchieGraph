@@ -161,6 +161,9 @@ public sealed class ToolRunner
 
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+
+        // Stops the tool during Cancel() itself: an application that is closing may not run another line.
+        using CancellationTokenRegistration stopAtOnce = cancel.Register(() => Stop(process));
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         limit.CancelAfter(Timeout);
         try

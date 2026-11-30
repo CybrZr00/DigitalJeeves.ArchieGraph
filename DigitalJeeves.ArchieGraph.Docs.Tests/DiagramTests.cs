@@ -36,8 +36,8 @@ public sealed class DiagramTests
         string source = Flows.DataFlow(flow, new Dictionary<string, string> { [ShopScan.Core] = "Shop.Core" }).Source;
 
         // d0 client, d1 controller, d2 service, d3 database.
-        Assert.Contains("d3 -.->|\"3. ShopContext.FindAsync\"| d2", source);
-        Assert.Contains("d2 -->|\"4. ShopContext.SaveChangesAsync\"| d3", source);
+        Assert.Contains("d3 -.->|\"3<br/>FindAsync\"| d2", source);
+        Assert.Contains("d2 -->|\"4<br/>SaveChangesAsync\"| d3", source);
         Assert.Contains("d3[(\"Database\")]", source);
         Assert.Contains("subgraph g1[\"Shop.Core\"]", source);
     }
@@ -98,6 +98,70 @@ public sealed class DiagramTests
         IReadOnlyList<Flow> flows = Flows.Suggest(Model, 4);
 
         Assert.Equal(new[] { ShopScan.Create, ShopScan.Sweep }.Order(), flows.Select(flow => flow.EntryId).Order());
+    }
+
+    [Fact]
+    public void DataFlow_LeavesOutCallsThatNeverLeaveTheCode()
+    {
+        RepositorySnapshot scan = ShopScan.Build();
+        scan.Facts.Methods.Single(method => method.Id == ShopScan.Create).Steps.Add(
+            new FactsStep { Method = ShopScan.Sweep, Label = "Sweeper.Tidy" });
+        scan.Facts.Methods.Single(method => method.Id == ShopScan.Sweep).Steps.Clear();
+
+        Flow flow = Flows.Build(CodeModel.Build(scan), ShopScan.Create)!;
+        DiagramSource diagram = Flows.DataFlow(flow, new Dictionary<string, string>());
+
+        Assert.Contains(flow.Participants, participant => participant.Label == "Sweeper");
+        Assert.DoesNotContain("Sweeper", diagram.Source);
+        Assert.Contains("Calls that never leave the code are not drawn.", diagram.Caption);
+    }
+
+    [Fact]
+    public void Suggest_DrawsStartupOnlyWhenThereIsNothingElse()
+    {
+        RepositorySnapshot scan = ShopScan.Build();
+        FactsMethod sweep = scan.Facts.Methods.Single(method => method.Id == ShopScan.Sweep);
+        sweep.Entry = "main";
+
+        Assert.Equal(ShopScan.Create, Assert.Single(Flows.Suggest(CodeModel.Build(scan), 4)).EntryId);
+
+        scan.Facts.Methods.Single(method => method.Id == ShopScan.Create).Entry = null;
+        Assert.Equal(ShopScan.Sweep, Assert.Single(Flows.Suggest(CodeModel.Build(scan), 4)).EntryId);
+    }
+
+    [Fact]
+    public void ProjectOverview_GroupsFamiliesWhenThereAreTooManyProjects()
+    {
+        RepositorySnapshot scan = ShopScan.Build();
+        List<ProjectInfo> many = scan.Projects.ToList();
+        many.AddRange(Enumerable.Range(0, 30).Select(number => new ProjectInfo(
+            "Tool" + number % 15 + ".Part" + number + "/p.csproj", "Tool" + number % 15 + ".Part" + number,
+            false, ["net10.0"], "library", [], [], [])));
+        CodeModel model = CodeModel.Build(scan with { Projects = many });
+
+        string source = Mermaid.ProjectOverview(model).Source;
+
+        Assert.Contains("Shop<br/><small>2 projects</small>", source);
+        Assert.Contains("Other projects", source);
+        Assert.True(source.Split("<small>").Length - 1 <= 12, source);
+
+        DiagramSource shop = Mermaid.Dependencies(model, ShopScan.Web)!;
+        Assert.Contains("Shop.Core", shop.Source);
+        Assert.DoesNotContain("Tool0", shop.Source);
+        Assert.Null(Mermaid.Dependencies(model, ShopScan.Core));
+    }
+
+    [Fact]
+    public void Numbers_AreWrittenAsRanges()
+    {
+        RepositorySnapshot scan = ShopScan.Build();
+        FactsMethod check = scan.Facts.Methods.Single(method => method.Id == ShopScan.Check);
+        check.Steps.Add(new FactsStep { External = "database", Label = "ShopContext.CountAsync" });
+        check.Steps.Add(new FactsStep { External = "database", Label = "ShopContext.AnyAsync" });
+
+        string source = Flows.DataFlow(Flows.Build(CodeModel.Build(scan), ShopScan.Create)!, new Dictionary<string, string>()).Source;
+
+        Assert.Contains("\"3-5<br/>FindAsync, CountAsync +1\"", source);
     }
 
     [Fact]
