@@ -64,20 +64,28 @@ public static class ManifestCheck
     /// <param name="document">The map to check.</param>
     /// <param name="tree">Repository-relative source path to blob OID, as the tree tracks it.</param>
     /// <param name="only">
-    /// When set, only this path can drift. A path outside the map's scope reports nothing, so a
-    /// hook that passes a changed file cannot fail on a file the map does not track.
+    /// When set, only this path can drift. A path outside the scope reports nothing, so a hook that
+    /// passes a changed file cannot fail on a file the map does not track.
+    /// </param>
+    /// <param name="scope">
+    /// The scope that decides whether <paramref name="only"/> is a source. When it is <c>null</c> the
+    /// shape-and-kind rule (<see cref="ImplMap.IsSourcePath"/>) is used instead, which is what every
+    /// caller did before the scope existed: a path that is not a tracked file kind reports nothing
+    /// either way, and only an <c>exclude</c> glob can differ between the two.
     /// </param>
     /// <returns>The differences, ordinal by path.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="document"/> or <paramref name="tree"/> is null.</exception>
     public static IReadOnlyList<ManifestDrift> Compare(
         ImplMapDocument document,
         IReadOnlyDictionary<string, string> tree,
-        string? only = null)
+        string? only = null,
+        SourceScope? scope = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(tree);
 
         List<ManifestDrift> drift = new();
-        if (only != null && !ImplMap.IsSourcePath(only))
+        if (only != null && !(scope?.IsSource(only) ?? ImplMap.IsSourcePath(only)))
         {
             return drift;
         }
