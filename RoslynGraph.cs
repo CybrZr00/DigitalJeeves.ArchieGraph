@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Build.Locator;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -38,12 +39,12 @@ public sealed record CallerSite(int Depth, string File, int Line, string Caller,
 /// <param name="AllEdges">Distinct edges before the cross-file filter.</param>
 /// <param name="CrossFileEdges">Distinct edges kept by default.</param>
 /// <param name="Tests">Fixture-style test methods.</param>
-/// <param name="TestsWithTypes">Tests that name at least one <c>src/</c> type.</param>
+/// <param name="TestsWithTypes">Tests that name at least one mapped source type.</param>
 /// <param name="TestTypePairs">Test to type attributions.</param>
 /// <param name="CompilationErrors">Compilation errors across the scoped projects.</param>
 /// <param name="CompilationErrorSamples">The first few error messages, for the refusal path.</param>
-/// <param name="WorkspaceFailures">MSBuild workspace diagnostics.</param>
-/// <param name="TypesPerProject">Type nodes per loaded project name.</param>
+/// <param name="WorkspaceFailures">MSBuild workspace diagnostics and the projects that failed to load.</param>
+/// <param name="TypesPerProject">Type nodes per loaded project, keyed by the repository-relative project path.</param>
 /// <param name="PhaseSeconds">Wall seconds per extraction phase, for the measurement gate.</param>
 public sealed record EmitResult(
     ImplMapDocument Document,
@@ -61,36 +62,59 @@ public sealed record EmitResult(
     IReadOnlyDictionary<string, int> TypesPerProject,
     IReadOnlyDictionary<string, double> PhaseSeconds);
 
+/// <summary>What <see cref="CodeGraphSession.OpenAsync"/> may be told to do.</summary>
+/// <param name="Tfm">
+/// The target framework to keep when a project targets several, or <c>null</c> (the default) to keep
+/// each project's highest. It is a preference, not a requirement: a project that does not target it
+/// keeps its highest framework and records a warning.
+/// </param>
+/// <param name="Restore">
+/// Whether a project with no <c>obj/project.assets.json</c> may be restored with one
+/// <c>dotnet restore</c> before loading. <c>false</c> turns the missing assets into an error instead,
+/// which is what <c>--no-restore</c> asks for.
+/// </param>
+public sealed record SessionOptions(string? Tfm = null, bool Restore = true);
+
 /// <summary>
-/// A loaded Roslyn view of the four projects the map covers, with the target framework pinned.
+/// A loaded Roslyn view of the discovered projects, with one target framework chosen per project.
 /// </summary>
 /// <remarks>
-/// A multi-target <c>.csproj</c> loads once per target framework (<c>Jackcess(net10.0)</c>,
-/// <c>Jackcess(net48)</c>). Keeping both halves doubles every node and duplicates every caller,
-/// so the session drops the suffixed projects that do not match <c>tfm</c> and keeps the
-/// unsuffixed single-target projects (the test projects carry no suffix; requiring one silently
-/// loses them).
+/// <para>
+/// The projects come from <see cref="ProjectDiscovery"/>, so nothing here names a repository layout.
+/// A multi-target <c>.csproj</c> loads once per target framework (<c>Lib(net10.0)</c>,
+/// <c>Lib(net48)</c>). Keeping both halves doubles every node and duplicates every caller, so the
+/// variants of one project file are grouped and exactly one is kept: the one whose suffix matches
+/// <see cref="SessionOptions.Tfm"/> when the caller named a framework, otherwise the highest by
+/// <see cref="TargetFrameworkName.Compare"/>. A single-target project carries no suffix and is left
+/// alone, because requiring a suffix would silently drop every single-target project, tests included.
+/// </para>
+/// <para>
+/// A project that fails to load is recorded in <see cref="WorkspaceFailures"/> and the run continues;
+/// one broken project in a monorepo must not stop the map for the rest. Only loading nothing at all
+/// is an error.
+/// </para>
 /// </remarks>
 public sealed class CodeGraphSession : IDisposable
 {
-    /// <summary>The default pinned target framework.</summary>
-    public const string DefaultTfm = "net10.0";
-
-    /// <summary>The four projects the map covers, repository-relative.</summary>
-    public static readonly IReadOnlyList<string> ScopeProjects = new[]
-    {
-        "src/Jackcess/Jackcess.csproj",
-        "src/Jackcess.Data/Jackcess.Data.csproj",
-        "tests/Jackcess.Tests/Jackcess.Tests.csproj",
-        "tests/Jackcess.Data.Tests/Jackcess.Data.Tests.csproj",
-    };
+    /// <summary>The NuGet assets file MSBuild needs before a project can be loaded.</summary>
+    private const string AssetsRelativePath = "obj/project.assets.json";
 
     private readonly MSBuildWorkspace _workspace;
+    private readonly string _root;
+    private readonly IReadOnlyList<DiscoveredProject> _projects;
     private readonly Dictionary<string, Compilation> _compilations = new(StringComparer.Ordinal);
 
-    private CodeGraphSession(MSBuildWorkspace workspace, Solution solution, IReadOnlyList<string> failures, double loadSeconds)
+    private CodeGraphSession(
+        MSBuildWorkspace workspace,
+        string root,
+        Solution solution,
+        IReadOnlyList<DiscoveredProject> projects,
+        IReadOnlyList<string> failures,
+        double loadSeconds)
     {
         _workspace = workspace;
+        _root = root;
+        _projects = projects;
         Solution = solution;
         WorkspaceFailures = failures;
         LoadSeconds = loadSeconds;
@@ -102,35 +126,84 @@ public sealed class CodeGraphSession : IDisposable
     /// <summary>Seconds spent from <see cref="OpenAsync"/> entry to the filtered solution.</summary>
     public double LoadSeconds { get; }
 
-    /// <summary>MSBuild workspace diagnostics, most of them expected noise from removed projects.</summary>
+    /// <summary>
+    /// MSBuild workspace diagnostics and one entry per project that could not be loaded. Most of the
+    /// entries are expected noise from removed projects; a load failure is worth reading.
+    /// </summary>
     public IReadOnlyList<string> WorkspaceFailures { get; }
 
-    /// <summary>Loads the four projects and pins one target framework.</summary>
-    /// <param name="root">The repository root.</param>
-    /// <param name="tfm">The target framework to keep.</param>
+    /// <summary>The discovered projects this session was asked to load, test and source alike.</summary>
+    public IReadOnlyList<DiscoveredProject> Projects => _projects;
+
+    /// <summary>Loads the discovered projects, restoring missing assets and choosing one framework each.</summary>
+    /// <param name="root">The repository root, absolute.</param>
+    /// <param name="projects">The projects <see cref="ProjectDiscovery"/> found, with their roles.</param>
+    /// <param name="options">The framework preference and the restore policy; the defaults are auto-select and restore.</param>
     /// <returns>The loaded session; dispose it when the query is finished.</returns>
-    /// <exception cref="InvalidOperationException">A scoped project could not be loaded.</exception>
-    public static async Task<CodeGraphSession> OpenAsync(string root, string tfm)
+    /// <exception cref="ArgumentException"><paramref name="root"/> is null or blank.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="projects"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// No project was discovered, a project has no <c>obj/project.assets.json</c> and restoring is not
+    /// allowed, <c>dotnet restore</c> failed, or no project could be loaded at all.
+    /// </exception>
+    public static async Task<CodeGraphSession> OpenAsync(
+        string root,
+        IReadOnlyList<DiscoveredProject> projects,
+        SessionOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
-        ArgumentException.ThrowIfNullOrWhiteSpace(tfm);
+        ArgumentNullException.ThrowIfNull(projects);
+        options ??= new SessionOptions();
 
-        Stopwatch load = Stopwatch.StartNew();
-        string[] scoped = ScopeProjects
-            .Select(relative => Path.GetFullPath(Path.Combine(root, relative)))
-            .ToArray();
-
-        foreach (string project in scoped)
+        if (projects.Count == 0)
         {
-            if (!File.Exists(project))
+            throw new InvalidOperationException(
+                "no projects were discovered; run `codegraph --list-projects` to see what discovery found "
+                + "and which globs, if any, excluded everything");
+        }
+
+        string fullRoot = Path.GetFullPath(root);
+        Stopwatch load = Stopwatch.StartNew();
+
+        List<string> failures = new();
+        List<ScopedProject> scoped = new();
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredProject project in projects)
+        {
+            string absolute = Path.GetFullPath(
+                Path.Combine(fullRoot, project.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!seen.Add(absolute))
             {
-                throw new InvalidOperationException("scoped project not found: " + project);
+                continue;
+            }
+
+            scoped.Add(new ScopedProject(project, absolute));
+        }
+
+        scoped.Sort(static (left, right) =>
+            string.CompareOrdinal(left.Discovered.RelativePath, right.Discovered.RelativePath));
+
+        List<ScopedProject> present = new();
+        foreach (ScopedProject project in scoped)
+        {
+            if (File.Exists(project.AbsolutePath))
+            {
+                present.Add(project);
+            }
+            else
+            {
+                failures.Add("project not found on disk: " + project.Discovered.RelativePath);
             }
         }
 
-        MSBuildLocator.RegisterDefaults();
+        RestoreMissingAssets(fullRoot, present, options.Restore);
 
-        List<string> failures = new();
+        if (!MSBuildLocator.IsRegistered)
+        {
+            MSBuildLocator.RegisterDefaults();
+        }
+
+        HashSet<string> scopedPaths = new(present.Select(project => project.AbsolutePath), StringComparer.OrdinalIgnoreCase);
         Dictionary<string, string> properties = new(StringComparer.OrdinalIgnoreCase)
         {
             ["Configuration"] = "Release",
@@ -143,9 +216,18 @@ public sealed class CodeGraphSession : IDisposable
 
         try
         {
-            foreach (string project in scoped)
+            // A project that fails to load is a warning, not the end of the run: one broken project in
+            // a monorepo must not cost the whole map.
+            foreach (ScopedProject project in present)
             {
-                await workspace.OpenProjectAsync(project).ConfigureAwait(false);
+                try
+                {
+                    await workspace.OpenProjectAsync(project.AbsolutePath).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    failures.Add("could not load " + project.Discovered.RelativePath + ": " + exception.Message);
+                }
             }
         }
         catch
@@ -156,24 +238,47 @@ public sealed class CodeGraphSession : IDisposable
 
         Solution solution = workspace.CurrentSolution;
 
-        // 1. Pin the TFM. Suffixed projects must match; unsuffixed (single-target) projects stay.
-        List<Project> drop = solution.Projects
-            .Where(project => project.Name.EndsWith(')')
-                && !project.Name.EndsWith("(" + tfm + ")", StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        // 1. Keep one target-framework variant per project file, and only the projects discovery chose.
+        //    A referenced project that discovery did not select (a tool or a sample the scope excluded)
+        //    is not part of the map: it is removed here so none of its types can leak into the graph.
+        List<Project> keep = new();
+        List<Project> drop = new();
+        foreach (Project project in solution.Projects)
+        {
+            if (project.FilePath != null && scopedPaths.Contains(Path.GetFullPath(project.FilePath)))
+            {
+                keep.Add(project);
+            }
+            else
+            {
+                drop.Add(project);
+            }
+        }
 
-        // 2. Scope to the four projects. A referenced project (tools/locksmoke) is not the map's.
-        drop.AddRange(solution.Projects.Where(project =>
-            !drop.Contains(project)
-            && (project.FilePath == null
-                || !scoped.Contains(Path.GetFullPath(project.FilePath), StringComparer.OrdinalIgnoreCase))));
-
+        drop.AddRange(ChooseVariants(keep, options.Tfm, failures));
         foreach (Project project in drop)
         {
             solution = solution.RemoveProject(project.Id);
         }
 
-        CodeGraphSession session = new(workspace, solution, failures, load.Elapsed.TotalSeconds);
+        if (!solution.Projects.Any())
+        {
+            workspace.Dispose();
+            StringBuilder message = new("no projects could be loaded from the discovered set");
+            if (failures.Count > 0)
+            {
+                message.Append(':').Append(Environment.NewLine);
+                foreach (string failure in failures.Take(10))
+                {
+                    message.Append("  ").Append(failure).Append(Environment.NewLine);
+                }
+            }
+
+            message.Append("run `codegraph --list-projects` to see what discovery found");
+            throw new InvalidOperationException(message.ToString());
+        }
+
+        CodeGraphSession session = new(workspace, fullRoot, solution, projects, failures, load.Elapsed.TotalSeconds);
         foreach (Project project in solution.Projects)
         {
             Compilation? compilation = await project.GetCompilationAsync().ConfigureAwait(false);
@@ -186,7 +291,7 @@ public sealed class CodeGraphSession : IDisposable
         return session;
     }
 
-    /// <summary>Returns the scoped projects with their compilations, ordinal by name.</summary>
+    /// <summary>Returns the scoped projects with their compilations, ordinal by project path.</summary>
     /// <returns>The loaded project pairs.</returns>
     public IReadOnlyList<(Project Project, Compilation Compilation)> GetCompilations()
     {
@@ -200,8 +305,43 @@ public sealed class CodeGraphSession : IDisposable
             }
         }
 
-        compilations.Sort(static (left, right) => string.CompareOrdinal(left.Item1.Name, right.Item1.Name));
+        compilations.Sort(static (left, right) =>
+        {
+            int byFile = string.CompareOrdinal(left.Item1.FilePath ?? "", right.Item1.FilePath ?? "");
+            return byFile != 0 ? byFile : string.CompareOrdinal(left.Item1.Name, right.Item1.Name);
+        });
+
         return compilations;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when discovery classified <paramref name="project"/> as a test project.
+    /// </summary>
+    /// <param name="project">A project from <see cref="Solution"/>.</param>
+    /// <returns><c>true</c> for a test project, and <c>false</c> for a source project or an unknown project.</returns>
+    /// <remarks>
+    /// The role comes from discovery, never from where the project file happens to live: a test project
+    /// may sit anywhere, and a project in a directory called <c>tests</c> may be ordinary source.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="project"/> is null.</exception>
+    public bool IsTestProject(Project project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        if (project.FilePath == null)
+        {
+            return false;
+        }
+
+        string relative = SourceScope.Relative(_root, project.FilePath);
+        foreach (DiscoveredProject discovered in _projects)
+        {
+            if (string.Equals(discovered.RelativePath, relative, StringComparison.OrdinalIgnoreCase))
+            {
+                return discovered.IsTest;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -209,11 +349,12 @@ public sealed class CodeGraphSession : IDisposable
     /// </summary>
     /// <param name="root">The repository root.</param>
     /// <param name="path">An absolute path.</param>
-    /// <returns>The relative path, or the input when it is not under the root.</returns>
+    /// <returns>The relative path, or the slash-normalised input when it is not under the root.</returns>
     public static string RelativePath(string root, string path)
     {
-        string relative = Path.GetRelativePath(root, path);
-        return relative.Replace('\\', '/');
+        // One slash normaliser for the whole tool: a second copy would eventually disagree with the
+        // paths git and the scope compare ordinally.
+        return SourceScope.Relative(root, path);
     }
 
     /// <inheritdoc />
@@ -221,7 +362,186 @@ public sealed class CodeGraphSession : IDisposable
     {
         _workspace.Dispose();
     }
+
+    /// <summary>Keeps one variant per project file, warning when the requested framework is absent.</summary>
+    private static List<Project> ChooseVariants(
+        IReadOnlyList<Project> loaded,
+        string? tfm,
+        List<string> warnings)
+    {
+        List<Project> drop = new();
+        IEnumerable<IGrouping<string, Project>> groups = loaded
+            .GroupBy(project => Path.GetFullPath(project.FilePath!), StringComparer.OrdinalIgnoreCase);
+        foreach (IGrouping<string, Project> group in groups)
+        {
+            List<Project> variants = group.OrderBy(project => project.Name, StringComparer.Ordinal).ToList();
+            if (variants.Count < 2)
+            {
+                // Single-target projects carry no suffix and must stay exactly as they are.
+                continue;
+            }
+
+            Project keep = PickVariant(variants, tfm, warnings);
+            foreach (Project variant in variants)
+            {
+                if (!ReferenceEquals(variant, keep))
+                {
+                    drop.Add(variant);
+                }
+            }
+        }
+
+        return drop;
+    }
+
+    private static Project PickVariant(List<Project> variants, string? tfm, List<string> warnings)
+    {
+        if (!string.IsNullOrWhiteSpace(tfm))
+        {
+            foreach (Project variant in variants)
+            {
+                if (string.Equals(
+                    TargetFrameworkName.FromProjectName(variant.Name),
+                    tfm,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return variant;
+                }
+            }
+
+            Project highest = Highest(variants);
+            warnings.Add(
+                "no variant of " + Path.GetFileName(highest.FilePath) + " targets '" + tfm
+                + "'; keeping " + highest.Name);
+            return highest;
+        }
+
+        return Highest(variants);
+    }
+
+    private static Project Highest(List<Project> variants)
+    {
+        Project best = variants[0];
+        for (int index = 1; index < variants.Count; index++)
+        {
+            int order = TargetFrameworkName.Compare(
+                TargetFrameworkName.FromProjectName(variants[index].Name),
+                TargetFrameworkName.FromProjectName(best.Name));
+            if (order > 0)
+            {
+                best = variants[index];
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>Restores every selected project that has no assets, once, or refuses when told not to.</summary>
+    private static void RestoreMissingAssets(
+        string root,
+        IReadOnlyList<ScopedProject> projects,
+        bool restore)
+    {
+        List<ScopedProject> missing = new();
+        foreach (ScopedProject project in projects)
+        {
+            string? directory = Path.GetDirectoryName(project.AbsolutePath);
+            string assets = Path.Combine(
+                directory ?? root,
+                AssetsRelativePath.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(assets))
+            {
+                missing.Add(project);
+            }
+        }
+
+        if (missing.Count == 0)
+        {
+            return;
+        }
+
+        string names = string.Join(
+            Environment.NewLine,
+            missing.Select(project => "  " + project.Discovered.RelativePath));
+
+        if (!restore)
+        {
+            throw new InvalidOperationException(
+                missing.Count + " project(s) have no " + AssetsRelativePath
+                + ", so MSBuild cannot load them:" + Environment.NewLine + names + Environment.NewLine
+                + "run `dotnet restore <project>` for them (or drop --no-restore so codegraph restores "
+                + "them for you), then retry");
+        }
+
+        Console.WriteLine(
+            "codegraph: " + missing.Count + " project(s) have no " + AssetsRelativePath
+            + "; running `dotnet restore` once for them:");
+        foreach (ScopedProject project in missing)
+        {
+            Console.WriteLine("  " + project.Discovered.RelativePath);
+        }
+
+        RunDotnetRestore(root, missing.Select(project => project.AbsolutePath).ToList());
+    }
+
+    /// <summary>Runs one <c>dotnet restore</c> for the given projects.</summary>
+    private static void RunDotnetRestore(string root, IReadOnlyList<string> projectPaths)
+    {
+        // This is the one place outside git plumbing that starts a process: the restore must happen
+        // before MSBuild loads anything, and `dotnet restore` is the only supported way to do it.
+        ProcessStartInfo startInfo = new("dotnet")
+        {
+            WorkingDirectory = root,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        startInfo.ArgumentList.Add("restore");
+        foreach (string projectPath in projectPaths)
+        {
+            startInfo.ArgumentList.Add(projectPath);
+        }
+
+        Process? process;
+        try
+        {
+            process = Process.Start(startInfo);
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception)
+        {
+            throw new InvalidOperationException(
+                "dotnet could not be started, so the missing assets cannot be restored: " + exception.Message,
+                exception);
+        }
+
+        if (process == null)
+        {
+            throw new InvalidOperationException(
+                "dotnet could not be started, so the missing assets cannot be restored");
+        }
+
+        using (process)
+        {
+            Task<string> standardOutput = process.StandardOutput.ReadToEndAsync();
+            Task<string> standardError = process.StandardError.ReadToEndAsync();
+            process.WaitForExit();
+            string output = standardOutput.GetAwaiter().GetResult();
+            string error = standardError.GetAwaiter().GetResult();
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    "dotnet restore failed with exit code " + process.ExitCode + ":"
+                    + Environment.NewLine + (error + output).Trim());
+            }
+        }
+    }
+
+    private sealed record ScopedProject(DiscoveredProject Discovered, string AbsolutePath);
 }
+
 
 /// <summary>Builds the map from Roslyn's semantic model, and answers live caller queries.</summary>
 public static class RoslynGraph
@@ -229,14 +549,24 @@ public static class RoslynGraph
     /// <summary>Extracts the map from the working tree.</summary>
     /// <param name="session">The loaded session.</param>
     /// <param name="root">The repository root.</param>
+    /// <param name="scope">The scope that decides which working-tree paths are part of the map.</param>
     /// <param name="allEdges">Keep intra-file edges as well as cross-file edges.</param>
     /// <returns>The document and the measurements the acceptance gate records.</returns>
-    public static async Task<EmitResult> EmitAsync(CodeGraphSession session, string root, bool allEdges)
+    /// <exception cref="ArgumentNullException"><paramref name="session"/> or <paramref name="scope"/> is null.</exception>
+    public static async Task<EmitResult> EmitAsync(
+        CodeGraphSession session,
+        string root,
+        SourceScope scope,
+        bool allEdges)
     {
         ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(scope);
         Stopwatch duration = Stopwatch.StartNew();
 
-        IReadOnlyDictionary<string, string> sources = GitBlobs.WorkingTree(root);
+        // The tracked tree, filtered by the scope the whole tool shares: discovery decided which
+        // projects are real, the scope decides which files are. Project and build files are in
+        // sources so that adding or editing one is drift, but they never become file nodes.
+        IReadOnlyDictionary<string, string> sources = GitBlobs.WorkingTree(root, scope);
         ImplMapDocument document = new();
         foreach ((string path, string oid) in sources)
         {
@@ -249,11 +579,17 @@ public static class RoslynGraph
         Dictionary<string, int> typesPerProject = new(StringComparer.Ordinal);
         Dictionary<string, double> phases = new(StringComparer.Ordinal);
         List<string> compilationErrorSamples = new();
+
+        // The types a test may be credited with exercising: the ones declared by a project discovery
+        // classified as source. Nothing here looks at a path prefix, because a repository is free to
+        // put its library and its tests wherever it likes.
+        HashSet<string> sourceTypeIds = new(StringComparer.Ordinal);
         int compilationErrors = 0;
 
         Stopwatch phase = Stopwatch.StartNew();
         foreach ((Project project, Compilation compilation) in session.GetCompilations())
         {
+            bool isTestProject = session.IsTestProject(project);
             int projectTypes = 0;
             foreach (INamedTypeSymbol type in SourceTypes(compilation.Assembly.GlobalNamespace))
             {
@@ -263,10 +599,16 @@ public static class RoslynGraph
                     continue;
                 }
 
+                string typeId = ImplMap.TypeNodeId(type.ToDisplayString());
+                if (!isTestProject)
+                {
+                    sourceTypeIds.Add(typeId);
+                }
+
                 Location? location = PrimaryLocation(type, root, sources);
                 ImplMapNode node = new()
                 {
-                    Id = ImplMap.TypeNodeId(type.ToDisplayString()),
+                    Id = typeId,
                     Kind = "type",
                     File = file,
                     Line = location == null ? 1 : location.GetLineSpan().StartLinePosition.Line + 1,
@@ -283,7 +625,12 @@ public static class RoslynGraph
                 projectTypes++;
             }
 
-            typesPerProject[project.Name] = projectTypes;
+            // Keyed by the repository-relative project file, so two projects that happen to share a
+            // file name in different directories keep their counts apart.
+            string projectKey = project.FilePath == null
+                ? project.Name
+                : CodeGraphSession.RelativePath(root, project.FilePath);
+            typesPerProject[projectKey] = projectTypes;
             Stopwatch diagnostics = Stopwatch.StartNew();
             foreach (Diagnostic diagnostic in compilation.GetDiagnostics())
             {
@@ -308,6 +655,13 @@ public static class RoslynGraph
 
         foreach (string file in sources.Keys)
         {
+            // Project and build files are tracked for drift only: a file node names C# that owns
+            // types, so a .csproj here would inflate the graph with nodes nothing can point at.
+            if (!SourceScope.IsCSharpFile(file))
+            {
+                continue;
+            }
+
             document.Nodes.Add(new ImplMapNode
             {
                 Id = ImplMap.FileNodeId(file),
@@ -390,20 +744,14 @@ public static class RoslynGraph
         phase.Stop();
         phases["edges"] = phase.Elapsed.TotalSeconds;
 
-        // Tests: [Fact]/[Theory] methods and the src/ types their bodies name. Hints, not coverage.
+        // Tests: the framework's test attributes on methods declared by a project discovery called a
+        // test project, and the source types their bodies name. Hints, not coverage.
         phase.Restart();
-        HashSet<string> sourceTypeIds = new(
-            document.Nodes
-                .Where(node => node.Kind == "type" && node.File.StartsWith("src/", StringComparison.Ordinal))
-                .Select(node => node.Id),
-            StringComparer.Ordinal);
-
         int testsWithTypes = 0;
         int testTypePairs = 0;
         foreach ((Project project, Compilation compilation) in session.GetCompilations())
         {
-            if (project.FilePath == null
-                || !CodeGraphSession.RelativePath(root, project.FilePath).StartsWith("tests/", StringComparison.Ordinal))
+            if (!session.IsTestProject(project))
             {
                 continue;
             }
@@ -648,13 +996,22 @@ public static class RoslynGraph
             || type.ToDisplayString().EndsWith("." + text, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Returns <c>true</c> when <paramref name="symbol"/> carries a test attribute from any of the
+    /// three frameworks the map understands: xunit (<c>Fact</c>, <c>Theory</c>), NUnit (<c>Test</c>,
+    /// <c>TestCase*</c>) or MSTest (<c>TestMethod*</c>, <c>DataTestMethod</c>).
+    /// </summary>
+    /// <remarks>
+    /// The walk climbs each attribute's base types, so a custom attribute derived from
+    /// <c>[Fact]</c> or <c>[TestMethod]</c> still counts and no framework assembly reference is needed.
+    /// </remarks>
     private static bool IsTestMethod(IMethodSymbol symbol)
     {
         foreach (AttributeData attribute in symbol.GetAttributes())
         {
             for (INamedTypeSymbol? current = attribute.AttributeClass; current != null; current = current.BaseType)
             {
-                if (current.Name is "FactAttribute" or "TheoryAttribute")
+                if (IsTestAttributeName(current.Name))
                 {
                     return true;
                 }
@@ -662,6 +1019,13 @@ public static class RoslynGraph
         }
 
         return false;
+    }
+
+    private static bool IsTestAttributeName(string name)
+    {
+        return name is "FactAttribute" or "TheoryAttribute"
+            or "TestAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute"
+            || name.StartsWith("TestCase", StringComparison.Ordinal);
     }
 
     private static string KindOf(
