@@ -306,19 +306,51 @@ public static class GitBlobs
         return Read(root, ":" + relativePath);
     }
 
+    /// <summary>The characters that make git treat a pathspec as a wildcard match rather than a literal path.</summary>
+    private static readonly char[] WildcardCharacters = { '*', '?', '[' };
+
     /// <summary>
     /// Runs one git command with the scope's pathspec prefilter after <c>--</c>, so git reports only
     /// the file kinds the map can hold.
     /// </summary>
     /// <remarks>
-    /// Only <c>git ls-files</c> and <c>git diff-files</c> take this form: both glob-match a pathspec
-    /// at any depth. It is a prefilter only, never the rule, so an over-wide match is harmless.
+    /// <para>
+    /// Only <c>git ls-files</c> and <c>git diff-files</c> take this form: both glob-match a wildcard
+    /// pathspec at any depth. It is a prefilter only, never the rule, so an over-wide match is
+    /// harmless.
+    /// </para>
+    /// <para>
+    /// git matches a wildcard-free pathspec literally: <c>Directory.Build.props</c> selects the copy
+    /// at the repository root and nothing deeper, so a nested <c>src/Directory.Build.props</c> would
+    /// be missing from every prefilted command — the index read — while <see cref="TreeAtHead"/>
+    /// (which has no pathspec) reported it. <c>check --staged</c> and <c>check --head</c> would then
+    /// disagree about the same commit, and a nested build file could never be in the map. Each such
+    /// pathspec therefore also gets a <c>*&#47;</c> form, which git's wildcard matcher applies at any
+    /// depth because it lets <c>*</c> cross <c>/</c>.
+    /// </para>
     /// </remarks>
     private static GitProcessResult RunScoped(string root, SourceScope scope, params string[] arguments)
     {
         List<string> all = new(arguments) { "--" };
-        all.AddRange(scope.Pathspecs);
+        all.AddRange(Pathspecs(scope));
         return GitProcess.Run(root, all.ToArray());
+    }
+
+    /// <summary>Returns the scope's pathspecs plus the wildcard form of every literal one.</summary>
+    /// <param name="scope">The scope that supplies the file kinds.</param>
+    /// <returns>The pathspecs to pass after <c>--</c>.</returns>
+    private static IReadOnlyList<string> Pathspecs(SourceScope scope)
+    {
+        List<string> specs = new(scope.Pathspecs);
+        foreach (string spec in scope.Pathspecs)
+        {
+            if (spec.IndexOfAny(WildcardCharacters) < 0)
+            {
+                specs.Add("*/" + spec);
+            }
+        }
+
+        return specs;
     }
 
     private static string? Read(string root, string spec)
