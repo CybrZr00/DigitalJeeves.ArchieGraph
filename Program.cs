@@ -154,7 +154,15 @@ public static class Program
 
         if (options.ListProjects)
         {
-            return ListProjects(scope, discovery);
+            return ListProjects(scope, discovery, options);
+        }
+
+        // A degraded discovery is a warning on every command, not only on --list-projects: a root
+        // solution that could not be parsed, or a solution line that pointed outside the repository,
+        // changes which projects the map covers, and the user has to be told before reading the map.
+        foreach (string warning in discovery.Warnings)
+        {
+            Console.Error.WriteLine("codegraph: warning: " + warning);
         }
 
         if (command.Length == 0)
@@ -177,9 +185,15 @@ public static class Program
     /// Prints what discovery found, so a user can sanity-check the project set with no configuration
     /// at all. Nothing is loaded and MSBuild is never located, so this is safe in any repository.
     /// </summary>
-    private static int ListProjects(SourceScope scope, DiscoveryResult discovery)
+    private static int ListProjects(SourceScope scope, DiscoveryResult discovery, Options options)
     {
+        // Discovery needs no configuration, so "where did the scope come from" has to be legible: an
+        // explicit --config, the optional codegraph.json, or neither. The hash distinguishes two
+        // different codegraph.json files and the default in one line.
+        string config = options.Config ?? "codegraph.json (optional)";
+
         Console.WriteLine("codegraph: scope");
+        Console.WriteLine("  config:       " + config);
         Console.WriteLine("  map:          " + scope.MapPath);
         Console.WriteLine("  tfm:          " + (scope.Tfm ?? "(auto: the highest each project targets)"));
         Console.WriteLine("  exclude:      " + Join(scope.Exclude));
@@ -288,12 +302,28 @@ public static class Program
         string output = Path.Combine(root, mapPath.Replace('/', Path.DirectorySeparatorChar));
         Stopwatch wall = Stopwatch.StartNew();
 
-        using CodeGraphSession session = await CodeGraphSession
-            .OpenAsync(
-                root,
-                discovery.Projects,
-                new SessionOptions(options.Tfm ?? scope.Tfm, !options.NoRestore))
-            .ConfigureAwait(false);
+        // Which projects were unrestored before the load, so a failure afterwards can say what the
+        // automatic restore did rather than guessing.
+        IReadOnlyList<string> missingBefore = ProjectsWithoutAssets(root, discovery.Projects);
+
+        CodeGraphSession? opened;
+        try
+        {
+            opened = await CodeGraphSession
+                .OpenAsync(
+                    root,
+                    discovery.Projects,
+                    new SessionOptions(options.Tfm ?? scope.Tfm, !options.NoRestore))
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            // Zero projects loaded, or assets missing under --no-restore: a load error, not a crash.
+            // The session's message already names the projects and both remedies.
+            return Error(exception.Message);
+        }
+
+        using CodeGraphSession session = opened;
 
         EmitResult result = await RoslynGraph
             .EmitAsync(session, root, scope, options.AllEdges)
@@ -309,21 +339,7 @@ public static class Program
                 Console.Error.WriteLine("  " + sample);
             }
 
-            IReadOnlyList<string> missingAssets = ProjectsWithoutAssets(root, discovery.Projects);
-            if (missingAssets.Count > 0)
-            {
-                Console.Error.WriteLine(
-                    "codegraph: " + missingAssets.Count + " project(s) have no obj/project.assets.json:");
-                foreach (string project in missingAssets)
-                {
-                    Console.Error.WriteLine("  " + project);
-                }
-
-                Console.Error.WriteLine(
-                    "codegraph: run `dotnet restore <project>` for those, or re-run without "
-                    + "--no-restore so codegraph restores them automatically.");
-            }
-
+            ReportAssets(session, missingBefore, options.NoRestore);
             return 2;
         }
 
@@ -613,9 +629,19 @@ public static class Program
         }
 
         Stopwatch wall = Stopwatch.StartNew();
-        using CodeGraphSession session = await CodeGraphSession
-            .OpenAsync(root, discovery.Projects, new SessionOptions(requestedTfm, !options.NoRestore))
-            .ConfigureAwait(false);
+        CodeGraphSession? opened;
+        try
+        {
+            opened = await CodeGraphSession
+                .OpenAsync(root, discovery.Projects, new SessionOptions(requestedTfm, !options.NoRestore))
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return Error(exception.Message);
+        }
+
+        using CodeGraphSession session = opened;
         IReadOnlyList<CallerSite> sites = await RoslynGraph
             .FindCallersAsync(session, root, options.Symbol, depth)
             .ConfigureAwait(false);
@@ -720,6 +746,55 @@ public static class Program
         }
 
         return missing;
+    }
+
+    /// <summary>
+    /// Explains the restore state after a failed load, naming projects rather than one repository's
+    /// solution file: which projects still have no <c>obj/project.assets.json</c> and what to do, or
+    /// that the automatic restore ran and the failure is something else.
+    /// </summary>
+    private static void ReportAssets(
+        CodeGraphSession session,
+        IReadOnlyList<string> missingBefore,
+        bool noRestore)
+    {
+        List<string> stillMissing = new();
+        foreach (DiscoveredProject project in session.ProjectsMissingAssets)
+        {
+            stillMissing.Add(project.RelativePath);
+        }
+
+        if (stillMissing.Count == 0 && noRestore)
+        {
+            stillMissing.AddRange(missingBefore);
+        }
+
+        if (stillMissing.Count == 0)
+        {
+            if (missingBefore.Count > 0)
+            {
+                Console.Error.WriteLine(
+                    "codegraph: `dotnet restore` was run for " + missingBefore.Count
+                    + " project(s) that had no obj/project.assets.json before this run; if they still "
+                    + "fail to load, the restore did not produce a usable build. Run "
+                    + "`dotnet restore <project>` yourself to see why.");
+            }
+
+            return;
+        }
+
+        Console.Error.WriteLine(
+            "codegraph: " + stillMissing.Count + " project(s) have no obj/project.assets.json:");
+        foreach (string project in stillMissing)
+        {
+            Console.Error.WriteLine("  " + project);
+        }
+
+        Console.Error.WriteLine(noRestore
+            ? "codegraph: run `dotnet restore <project>` for those, or re-run without --no-restore so "
+                + "codegraph restores them automatically."
+            : "codegraph: codegraph restored them on this run and they still have no assets, so run "
+                + "`dotnet restore <project>` yourself to see the restore error.");
     }
 
     /// <summary>

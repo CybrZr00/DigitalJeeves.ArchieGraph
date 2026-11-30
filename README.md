@@ -116,6 +116,7 @@ warnings, then exits 0 without loading a project or locating MSBuild:
 
 ```text
 codegraph: scope
+  config:       codegraph.json (optional)
   map:          docs/impl-map.json
   tfm:          (auto: the highest each project targets)
   exclude:      (none)
@@ -124,15 +125,16 @@ codegraph: scope
   config hash:  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 
 codegraph: root solutions
-  Jackcess.slnx
+  DigitalJeeves.ArchieGraph.slnx
 
 codegraph: 2 project(s) to load
-  source src/Jackcess/Jackcess.csproj  (no test evidence)
-  test   tests/Jackcess.Tests/Jackcess.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
-
-codegraph: 2 tracked project(s) not loaded
-  tools/locksmoke/locksmoke.csproj
+  test   DigitalJeeves.ArchieGraph.Tests/DigitalJeeves.ArchieGraph.Tests.csproj  (PackageReference Microsoft.NET.Test.Sdk)
+  source DigitalJeeves.ArchieGraph.csproj  (no test evidence)
 ```
+
+`config` says where the scope came from (`codegraph.json` when it is optional and absent, or the
+`--config` path you named), and the hash changes as soon as the contents do. The sample above is
+this repository's own output: no configuration file exists here.
 
 ## `codegraph.json`
 
