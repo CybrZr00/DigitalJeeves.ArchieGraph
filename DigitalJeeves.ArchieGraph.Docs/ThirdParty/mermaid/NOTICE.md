@@ -5,9 +5,11 @@ Docs Studio and in exported documents.
 
 - Source: https://cdn.jsdelivr.net/npm/mermaid@12.4.0/dist/mermaid.min.js
 - SHA-256 (base64): wIkeTAQT0HEK0ZO0MdjLvp0DFjblHEZ9EdqkchuiIJQ=
-- Licence: MIT, https://github.com/mermaid-js/mermaid/blob/develop/LICENSE
+- Licence: MIT, in [`LICENSE`](LICENSE) beside this file, also unmodified
+- Licence source: https://cdn.jsdelivr.net/npm/mermaid@12.4.0/LICENSE
+- Licence SHA-256 (base64): 7J+2fcsl7MxBbtVuGquBkiLIBaKkv+TLGedVa/L/3oA=
 
-Notices for the libraries Mermaid bundles are in comments inside the file.
+Notices for the libraries Mermaid bundles are in comments inside the script.
 
-To upgrade, replace the file, update the version and hash above, and run the tests. The exported
-documents embed this file, so check one in a browser after upgrading.
+To upgrade, replace both files, update the version and hashes above, and run the tests. The exported
+documents can embed the script, so check one in a browser after upgrading.
