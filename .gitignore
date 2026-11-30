@@ -1,0 +1,38 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+[Aa]rtifacts/
+[Pp]ublish/
+*.nupkg
+*.snupkg
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userprefs
+*.rsuser
+
+# IDE++ per-user state (absolute paths, chat transcripts, embeddings)
+.ideplusplus/
+
+# NuGet
+*.nuget.props
+*.nuget.targets
+project.lock.json
+
+# Test and coverage output
+TestResults/
+[Cc]overage/
+*.coverage
+*.trx
+
+# Logs and OS noise
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
