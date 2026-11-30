@@ -46,6 +46,12 @@ public static class Program
           callers  --symbol <name> [--depth N] [--tfm <moniker>] [--no-cache] [--no-restore]
                    Live query: who calls a type or member, with file:line. Depth 1 is direct.
 
+          facts    [--out <path>] [--map-out <path>] [--tfm <moniker>] [--no-restore]
+                   Write what a documentation draft needs beyond the map: summaries, entry points,
+                   the calls each method makes and the databases, services and files it reaches.
+                   Writes .codegraph/facts.json. --map-out also writes a map from the same load,
+                   under .codegraph/. Compile errors and untracked files are recorded, not refused.
+
           --list-projects [--config <path>]
                    Print what discovery found - every project with its role and the evidence for it,
                    the projects it left out, the root solutions, any warnings and the configured
@@ -177,6 +183,7 @@ public static class Program
             "status" => Status(root, scope, discovery, options),
             "query" => Query(root, scope, discovery, options),
             "callers" => await CallersAsync(root, scope, discovery, options).ConfigureAwait(false),
+            "facts" => await FactsAsync(root, scope, discovery, options).ConfigureAwait(false),
             _ => UsageError("unknown command '" + command + "'"),
         };
     }
@@ -726,6 +733,134 @@ public static class Program
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    private const string CacheDirectory = ".codegraph";
+
+    /// <summary>
+    /// Writes the facts a documentation draft is built from, and optionally a map from the same load.
+    /// Unlike <c>emit</c> it carries on past compile errors and untracked files, recording both, so a
+    /// draft can be made of a repository mid-change. That is why its map may only go in the cache.
+    /// </summary>
+    private static async Task<int> FactsAsync(
+        string root,
+        SourceScope scope,
+        DiscoveryResult discovery,
+        Options options)
+    {
+        if (discovery.Projects.Count == 0)
+        {
+            return Error(
+                "no projects discovered, so there is nothing to describe. Run "
+                + "`codegraph --list-projects` to see what discovery looked at.");
+        }
+
+        string factsPath;
+        string? mapPath = null;
+        try
+        {
+            factsPath = InRepository(root, "--out", options.Map ?? CacheDirectory + "/facts.json");
+            if (options.MapOut != null)
+            {
+                mapPath = InRepository(root, "--map-out", options.MapOut);
+                if (!mapPath.StartsWith(CacheDirectory + "/", StringComparison.Ordinal))
+                {
+                    return UsageError(
+                        "--map-out must be under " + CacheDirectory + "/; use emit for a map you commit");
+                }
+            }
+        }
+        catch (ArgumentException exception)
+        {
+            return UsageError(exception.Message);
+        }
+
+        Stopwatch wall = Stopwatch.StartNew();
+        CodeGraphSession? opened;
+        try
+        {
+            opened = await CodeGraphSession
+                .OpenAsync(root, discovery.Projects, new SessionOptions(options.Tfm ?? scope.Tfm, !options.NoRestore))
+                .ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return Error(exception.Message);
+        }
+
+        using CodeGraphSession session = opened;
+        Console.WriteLine(
+            "codegraph: " + session.Solution.Projects.Count() + " project(s) loaded in "
+            + session.LoadSeconds.ToString("F1") + " s; reading method bodies");
+        FactsDocument facts = await FactsExtractor.ExtractAsync(session, root, scope).ConfigureAwait(false);
+        facts.UntrackedFiles.AddRange(GitBlobs.UntrackedSources(root, scope));
+
+        if (mapPath != null)
+        {
+            Console.WriteLine("codegraph: building the map");
+            EmitResult result = await RoslynGraph.EmitAsync(session, root, scope, false).ConfigureAwait(false);
+            facts.CompilationErrors = result.CompilationErrors;
+            facts.CompilationErrorSamples.AddRange(result.CompilationErrorSamples);
+            WriteOutput(root, mapPath, ImplMap.Serialize(result.Document));
+            Console.WriteLine("codegraph: wrote " + mapPath);
+        }
+        else
+        {
+            foreach ((_, Compilation compilation) in session.GetCompilations())
+            {
+                foreach (Diagnostic diagnostic in compilation.GetDiagnostics()
+                    .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+                {
+                    facts.CompilationErrors++;
+                    if (facts.CompilationErrorSamples.Count < 5)
+                    {
+                        facts.CompilationErrorSamples.Add(diagnostic.ToString());
+                    }
+                }
+            }
+        }
+
+        WriteOutput(root, factsPath, Facts.Serialize(facts));
+        Console.WriteLine(
+            "codegraph: " + facts.Types.Count + " type(s), " + facts.Methods.Count + " method(s), "
+            + facts.Methods.Count(method => method.Entry != null) + " entry point(s), "
+            + facts.Methods.Sum(method => method.Steps.Count(step => step.External != null))
+            + " call(s) leaving the process");
+        Console.WriteLine(
+            "codegraph: wrote " + factsPath + " in " + wall.Elapsed.TotalSeconds.ToString("F1") + " s");
+
+        if (facts.CompilationErrors > 0)
+        {
+            Console.Error.WriteLine(
+                "codegraph: warning: " + facts.CompilationErrors + " compilation error(s), so some calls "
+                + "may be missing. The first: " + facts.CompilationErrorSamples[0]);
+        }
+
+        if (facts.UntrackedFiles.Count > 0)
+        {
+            Console.Error.WriteLine(
+                "codegraph: warning: " + facts.UntrackedFiles.Count
+                + " untracked source file(s) are left out; `git add` them to include them");
+        }
+
+        return 0;
+    }
+
+    /// <summary>Writes a file in the repository. The cache directory is kept out of git by itself.</summary>
+    private static void WriteOutput(string root, string relativePath, string text)
+    {
+        string output = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+        if (relativePath.StartsWith(CacheDirectory + "/", StringComparison.Ordinal))
+        {
+            string ignore = Path.Combine(root, CacheDirectory, ".gitignore");
+            if (!File.Exists(ignore))
+            {
+                File.WriteAllText(ignore, "*\n");
+            }
+        }
+
+        File.WriteAllText(output, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+
     /// <summary>Returns the discovered projects that have never been restored.</summary>
     /// <remarks>
     /// The session restores these itself; this list exists so the refusal path can name them instead
@@ -863,6 +998,8 @@ public static class Program
 
         public string? Config { get; private set; }
 
+        public string? MapOut { get; private set; }
+
         public string? Tfm { get; private set; }
 
         public string? File { get; private set; }
@@ -914,6 +1051,7 @@ public static class Program
 
                     case "--out":
                     case "--map":
+                    case "--map-out":
                     case "--config":
                     case "--tfm":
                     case "--file":
@@ -935,6 +1073,10 @@ public static class Program
 
                             case "--config":
                                 options.Config = value.Replace('\\', '/');
+                                break;
+
+                            case "--map-out":
+                                options.MapOut = value;
                                 break;
 
                             case "--tfm":

@@ -1240,7 +1240,7 @@ public static class RoslynGraph
     /// The walk climbs each attribute's base types, so a custom attribute derived from
     /// <c>[Fact]</c> or <c>[TestMethod]</c> still counts and no framework assembly reference is needed.
     /// </remarks>
-    private static bool IsTestMethod(IMethodSymbol symbol)
+    internal static bool IsTestMethod(IMethodSymbol symbol)
     {
         foreach (AttributeData attribute in symbol.GetAttributes())
         {
@@ -1315,7 +1315,7 @@ public static class RoslynGraph
         return target.TypeKind == TypeKind.Interface ? "implements" : "inherits";
     }
 
-    private static string VisibilityOf(INamedTypeSymbol symbol)
+    internal static string VisibilityOf(INamedTypeSymbol symbol)
     {
         return symbol.DeclaredAccessibility switch
         {
@@ -1330,7 +1330,7 @@ public static class RoslynGraph
     }
 
     /// <summary>Returns the file that declares <paramref name="type"/>, or <c>null</c> when untracked.</summary>
-    private static string? PrimaryFile(
+    internal static string? PrimaryFile(
         string root,
         INamedTypeSymbol type,
         IReadOnlyDictionary<string, string> sources)
@@ -1387,7 +1387,7 @@ public static class RoslynGraph
         return best;
     }
 
-    private static IEnumerable<INamedTypeSymbol> SourceTypes(INamespaceSymbol container)
+    internal static IEnumerable<INamedTypeSymbol> SourceTypes(INamespaceSymbol container)
     {
         foreach (INamespaceSymbol child in container.GetNamespaceMembers())
         {

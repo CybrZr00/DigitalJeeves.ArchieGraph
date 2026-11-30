@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <Compile Include="../DigitalJeeves.ArchieGraph.Tests/TestSupport/TempGitRepository.cs" Link="TestSupport/TempGitRepository.cs" />
+    <!-- Roslyn-free, so the facts tests read the tool's output with its own reader. -->
+    <Compile Include="../FactsDocument.cs" Link="Linked/FactsDocument.cs" />
   </ItemGroup>
 
   <!--

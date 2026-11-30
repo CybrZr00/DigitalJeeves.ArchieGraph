@@ -199,7 +199,8 @@ public sealed class EmitTests
         return (edges, exercises);
     }
 
-    private static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
+    /// <summary>Runs the built tool in <paramref name="workingDirectory"/>, as a user would.</summary>
+    internal static (int ExitCode, string Output) RunTool(string workingDirectory, params string[] arguments)
     {
         string tool = typeof(EmitTests).Assembly
             .GetCustomAttributes<AssemblyMetadataAttribute>()
